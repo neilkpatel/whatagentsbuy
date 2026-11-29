@@ -300,6 +300,12 @@ def test_solana_overwrite_guard():
     check("solana guard allows clean rerun", not (0 and old_tot > new_tot))
 
 
+def test_solana_facilitator_presence():
+    import sweep_solana
+    check("PayAI facilitator is defined", hasattr(sweep_solana, "PAYAI_FACILITATOR"))
+    check("PayAI facilitator is the expected address", sweep_solana.PAYAI_FACILITATOR == "7JAuWxcEpZL2wK3gm6eTR2p7d1SAofM4EHxuTgemAAae")
+
+
 # --- budget must use the capped price, never a response-polluted charged ------
 # A perps endpoint returned a $1915 futures price that the charged parser read,
 # which tripped the budget and stopped a run early. Budget must be immune to it.
