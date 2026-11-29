@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+PAYAI_FACILITATOR = "7JAuWxcEpZL2wK3gm6eTR2p7d1SAofM4EHxuTgemAAae"
 RPCS = ["https://api.mainnet-beta.solana.com",
         "https://solana-rpc.publicnode.com",
         "https://rpc.ankr.com/solana"]
@@ -193,6 +194,12 @@ def main():
         wmap = {w.strip(): "?" for w in a.wallets.split(",") if w.strip()}
     else:
         wmap = tracked_solana_wallets()
+    # Ensure the PayAI facilitator address is always included so that
+    # trench-lessons.vercel.app (and any other services using the same
+    # facilitator) are accounted for in the sweep, even if they are not
+    # present in the current resource feeds.
+    if PAYAI_FACILITATOR not in wmap:
+        wmap[PAYAI_FACILITATOR] = "trench-lessons.vercel.app"
     print(f"sweeping {len(wmap)} Solana payTo address(es) over {a.hours}h", file=sys.stderr)
     out, meta = sweep(list(wmap), a.hours)
     for w in out:
