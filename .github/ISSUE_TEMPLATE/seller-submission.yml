@@ -1,5 +1,5 @@
 name: Seller submission
-description: Ask for an independent paid check of your x402 service. Free, unsponsored, no date promised.
+description: Ask for an independent paid check of your x402 service. $1 in USDC on Base moves you to the front of the line. Unsponsored.
 title: "Seller submission: <your host>"
 labels: ["seller-submission"]
 body:
@@ -8,7 +8,13 @@ body:
       value: |
         Read https://whatagentsbuy.com/submit first. It explains what happens and shows the public queue.
 
-        I buy from your service with my own wallet and publish what was quoted, what was charged and whether the goods arrived. Nobody pays to be checked, and asking does not earn a good grade. The price and payment address are read from your live 402 at the moment of purchase, never from this form.
+        I buy from your service with my own wallet and publish what was quoted, what was charged and whether the goods arrived. A check costs $1: send 1 USDC on Base to `0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A` and paste the transaction hash below. It pays for the check, never for the grade, and the result is published whatever it is. The price and payment address of your service are read from your live 402 at the moment of purchase, never from this form.
+  - type: input
+    id: fee_tx
+    attributes:
+      label: Check fee transaction
+      description: The hash of your 1 USDC transfer on Base to 0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A. Paid submissions are checked first, in the order they paid. Leave blank to wait in the free line, with no date promised.
+      placeholder: "0x..."
   - type: input
     id: url
     attributes:
@@ -84,5 +90,5 @@ body:
       options:
         - label: I run this service, or I am submitting it for the person who does.
           required: true
-        - label: I understand the result is published whatever it is, and that nobody pays for a check or a grade.
+        - label: I understand the result is published whatever it is, and that the $1 fee pays for the check, never for the grade.
           required: true
