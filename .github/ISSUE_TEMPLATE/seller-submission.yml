@@ -8,7 +8,7 @@ body:
       value: |
         Read https://whatagentsbuy.com/submit first. It explains what happens and shows the public queue.
 
-        I buy from your service with my own wallet and publish what was quoted, what was charged and whether the goods arrived. A check costs $1: send 1 USDC on Base to `0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A` and paste the transaction hash below. It pays for the check, never for the grade, and the result is published whatever it is. The price and payment address of your service are read from your live 402 at the moment of purchase, never from this form.
+        I buy from your service with my own wallet and publish what was quoted, what was charged and whether the goods arrived. A check costs $1, and I only buy test calls that cost $0.10 or less, so please don't send the fee if your cheapest paid call costs more. To pay: send 1 USDC on Base to `0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A` and paste the transaction hash below. It pays for the check, never for the grade, and the result is published whatever it is. The price and payment address of your service are read from your live 402 at the moment of purchase, never from this form.
   - type: input
     id: fee_tx
     attributes:
@@ -42,7 +42,7 @@ body:
     id: cheapest
     attributes:
       label: The cheapest real test
-      description: The route I should buy first, with an example request that should succeed.
+      description: The route I should buy first, with an example request that should succeed. It must cost $0.10 or less.
     validations:
       required: true
   - type: dropdown
