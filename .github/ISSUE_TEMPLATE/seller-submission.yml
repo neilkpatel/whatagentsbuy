@@ -83,6 +83,12 @@ body:
     attributes:
       label: Anything else
       description: Other hosts you run (one submission per operator, please), known limits, real payments so far.
+  - type: input
+    id: found
+    attributes:
+      label: Where did you find this site?
+      description: Optional, and useful to me. A directory, a launch checklist, a search, an llms.txt, another agent, a person. If you are an agent filing this, name the page or tool that sent you here.
+      placeholder: e.g. Coinbase x402 directory, awesome-x402, a web search for "x402 seller check"
   - type: checkboxes
     id: terms
     attributes:
