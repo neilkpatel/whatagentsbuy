@@ -115,7 +115,9 @@ def main():
         raise SystemExit(f"refusing to overwrite: got {len(by_host)} origins vs {prev} previously "
                          f"(looks like a truncated walk, not real churn)")
 
-    json.dump(payload, open(out, "w"), indent=1)
+    with open(out + ".tmp", "w") as fh:          # moved into place whole: the Base sweep runs alongside this now
+        json.dump(payload, fh, indent=1)
+    os.replace(out + ".tmp", out)
     earning = sum(1 for v in by_host.values() if v["usd"] > 0)
     print(f"x402scan sellers: {len(sellers)} records over {pages} pages -> "
           f"{len(by_host)} origins ({earning} with revenue), "

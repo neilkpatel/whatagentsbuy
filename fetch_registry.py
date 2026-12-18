@@ -18,11 +18,14 @@ import json, os, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
-UA = {"User-Agent": "touchstone-probe/0.1 (+https://touchstone.neilkpatel.com)"}
+UA = {"User-Agent": "whatagentsbuy-probe/0.2 (+https://whatagentsbuy.com/bot)"}
 API = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources"
 
-PAGE = 100
-MAX_OFFSET = 60000
+# 12/16/26: 1,000 a request (the API serves that in under a second). At 100 the walk was 526 requests and about
+# four minutes. The walk ends when a page comes back short, and the cap below is only a backstop: the old
+# cap of 60,000 sat 14% above a registry of 52,553 and would have truncated it silently.
+PAGE = 1000
+MAX_OFFSET = 400000
 TRIES = 3
 # A real registry does not shrink by a quarter overnight. Anything below this
 # ratio is treated as a broken fetch, not as churn.
@@ -34,7 +37,7 @@ def get_page(offset):
     for attempt in range(TRIES):
         try:
             url = f"{API}?limit={PAGE}&offset={offset}"
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
                 return json.load(r).get("items", [])
         except Exception as e:
             last = e
@@ -79,7 +82,11 @@ def main():
         )
 
     out = os.path.join(DATA, "cdp_resources_raw.json")
-    json.dump(items, open(out, "w"))
+    # Written to one side and moved into place: other steps of the daily job now run at the same time as this
+    # one, and a reader must never find half a file.
+    with open(out + ".tmp", "w") as fh:
+        json.dump(items, fh)
+    os.replace(out + ".tmp", out)
     # keep a dated copy so registry churn itself becomes a time series
     stamp = time.strftime("%Y-%m-%d")
     json.dump({"date": stamp, "count": len(items), "partial": partial,

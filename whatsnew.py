@@ -71,17 +71,17 @@ DATA = os.path.join(HERE, "data")
 IDX = os.path.join(DATA, "index")
 API = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources"
 UA = {"User-Agent": "whatagentsbuy-probe/0.1 (+https://whatagentsbuy.com)"}
-PAGE = 100
+PAGE = 1000      # 12/16/26: was 100 (526 requests, about four minutes); the API serves 1,000 in under a second
 TRIES = 3
 
 
 def fetch_registry():
     items, offset = [], 0
-    while offset <= 60000:
+    while offset <= 400000:
         for attempt in range(TRIES):
             try:
                 url = f"{API}?limit={PAGE}&offset={offset}"
-                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
                     got = json.load(r).get("items", [])
                 break
             except Exception:

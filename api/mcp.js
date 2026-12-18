@@ -17,6 +17,16 @@
 import { siteJson } from "./_x402.js";
 import { createHash } from "crypto";
 
+// One seller, two spellings. Our data files key a seller by the name it is filed under, which for some is
+// "www.x.com", while callers (and normHost) use the bare name. Until 12/17/26 every lookup compared the two
+// strings exactly, so all 82 sellers filed under www. answered "no data" to every tool.
+const bareHost = (h) => String(h || "").toLowerCase().replace(/^www\./, "");
+const sameHost = (a, b) => bareHost(a) === bareHost(b);
+const sellerOf = (pf, host) => {
+  const s = (pf && pf.sellers) || {}, b = bareHost(host);
+  return s[host] || s[b] || s["www." + b] || null;
+};
+
 // Read the body ourselves. Vercel's platform parser rejects malformed JSON with
 // an opaque empty 400 before our handler runs, so a client that sends slightly
 // bad JSON never sees a proper JSON-RPC parse error. With the parser off we read
@@ -150,15 +160,16 @@ const TOOLS = [
     name: "rank_by_accuracy",
     title: "Who returns the most accurate value in a category",
     description:
-      "USE WHEN a category has an objective right answer (crypto-price, stock-price, fx-rate, gas-price, " +
+      "USE WHEN a category has an objective right answer (crypto-price, fx-rate, gas-price, " +
       "wallet-balance, weather) and you want the sellers we PAID ranked by how close their returned value was " +
-      "to a primary source that cannot be a reseller (exchange median, chain balanceOf, ECB rates, FMP quote). " +
-      "Top rows are the cheapest accurate sellers. Call with no category to list the available ones. (Formerly " +
+      "to a primary source that cannot be a reseller (exchange median, chain balanceOf, ECB rates). " +
+      "Top rows are the cheapest accurate sellers. Every row carries the day it was measured: this is a dated " +
+      "sample, not a live reading. Call with no category to list the available ones. (Formerly " +
       "named most_accurate.)",
     inputSchema: {
       type: "object",
       properties: {
-        category: { type: "string", description: "One of: crypto-price, stock-price, fx-rate, gas-price, wallet-balance, weather. Omit to list categories." },
+        category: { type: "string", description: "One of: crypto-price, fx-rate, gas-price, wallet-balance, weather. Omit to list categories." },
         limit: { type: "integer", description: "How many results (default 10, max 50)" },
       },
     },
@@ -255,9 +266,9 @@ async function paymentSafetyDetail(host, fetchJson) {
     fetchJson("/api/ratings.json"),
     fetchJson("/api/leaderboard.json"),
   ]);
-  const p = (probe.origins || []).find((o) => (o.host || "").toLowerCase() === host) || null;
-  const grades = (ratings.ratings || []).filter((r) => (r.service || "").toLowerCase() === host);
-  const lb = (board.rows || []).find((r) => (r.host || "").toLowerCase() === host) || null;
+  const p = (probe.origins || []).find((o) => sameHost(o.host, host)) || null;
+  const grades = (ratings.ratings || []).filter((r) => sameHost(r.service, host));
+  const lb = (board.rows || []).find((r) => sameHost(r.host, host)) || null;
   const warnings = [];
   if (!p) {
     warnings.push(
@@ -269,11 +280,35 @@ async function paymentSafetyDetail(host, fetchJson) {
     // null means the probe never captured a comparable pair. A null must not
     // read as a mismatch (that would be an accusation nobody measured) and
     // must not read as a match either.
-    if (p.payto_matches_listing === false)
-      warnings.push(
+    if (p.payto_matches_listing === false) {
+      // Name the route and both addresses. A seller reading this about itself has to be able to act on it:
+      // on 12/17/26 one ran the check on itself six times and could not tell which of its routes was meant.
+      const mm = Array.isArray(p.payto_mismatches) ? p.payto_mismatches.slice(0, 3) : [];
+      const where = mm.length
+        ? " Routes: " + mm.map((x) => `${x.url} quotes ${(x.live || []).join(" or ")}, the directory lists ` +
+            `${(x.listed || []).join(" or ")}`).join("; ") + "." +
+          (p.payto_routes_compared != null
+            ? ` ${p.payto_routes_matching} of ${p.payto_routes_compared} compared routes agree with the directory.`
+            : "")
+        : "";
+      if (p.payto_explained) {
+        // Backed by the seller's own catalogue or by its other routes: a wallet change, not an alarm (12/17/26).
+        warnings.push(
+          "Its live payment address differs from its directory listing on at least one route, but " +
+          ({ routes: "its other routes still match their listings",
+             catalogue: "its own published catalogue names the live address",
+             both: "its own published catalogue names the live address and its other routes still match" }[p.payto_explained] ||
+            "the difference is backed by its own data") +
+          ". That is what a wallet change looks like. Read the payTo out of the live 402 and confirm it before " +
+          "signing anything." + where);
+      } else warnings.push(
         "CRITICAL: its live payment address does not match the address the directory lists for it. " +
         "Money would go somewhere the catalogue does not name. Read the payTo out of the live 402 " +
-        "and confirm it before signing anything.");
+        "and confirm it before signing anything." + where +
+        " The two directories we read (Coinbase's and PayAI's) refresh a listing only when a payment settles " +
+        "there, so a seller that has changed wallets reads this way until one settles at the new address. " +
+        "This check cannot tell that from a redirected payment, which is why it stops you.");
+    }
     if (p.price_matches_listing === false)
       warnings.push(
         `Its live quote disagrees with its listing: ${JSON.stringify(p.price_mismatches?.slice(0, 2) || [])}. ` +
@@ -295,6 +330,9 @@ async function paymentSafetyDetail(host, fetchJson) {
   }
   if (lb?.demand === "one wallet")
     warnings.push("Almost all of its revenue comes from a single wallet, so its volume is not evidence of broad demand.");
+  if (lb?.demand === "seller-funded")
+    warnings.push("Most of its revenue came from wallets it sent USDC to before they paid it, so its volume " +
+      "is not evidence of demand.");
   return {
     checked_live: Boolean(p),
     warnings,
@@ -302,6 +340,8 @@ async function paymentSafetyDetail(host, fetchJson) {
       answered: p.answered, endpoints_checked: p.endpoints_checked,
       returns_402_unpaid: p.returns_402_unpaid, price_matches_listing: p.price_matches_listing,
       payto_matches_listing: p.payto_matches_listing, phantom_paywall: p.phantom_paywall,
+      payto_routes_compared: p.payto_routes_compared ?? null, payto_routes_matching: p.payto_routes_matching ?? null,
+      payto_mismatches: p.payto_mismatches || [], payto_explained: p.payto_explained || null,
       median_ms: p.median_ms, free_tier: p.free_tier,
     },
     grades_we_earned_by_paying: grades.map((g) => ({
@@ -398,24 +438,55 @@ export async function runTool(name, args, fetchJson = siteJson) {
   if (name === "get_service") {
     const host = String(a.host || "").trim().toLowerCase();
     if (!host) throw new Error("host is required");
-    const [ratings, board] = await Promise.all([
+    const [ratings, board, pf] = await Promise.all([
       fetchJson("/api/ratings.json"),
       fetchJson("/api/leaderboard.json"),
+      fetchJson("/api/preflight.json").catch(() => ({ sellers: {} })),
     ]);
     const grades = (ratings.ratings || []).filter(
-      (r) => (r.service || "").toLowerCase() === host
+      (r) => sameHost(r.service, host)
     );
-    const lb = (board.rows || []).find((r) => (r.host || "").toLowerCase() === host) || null;
-    if (!grades.length && !lb) {
+    const lb = (board.rows || []).find((r) => sameHost(r.host, host)) || null;
+    // The same record check_before_paying answers from. Until 12/17/26 this tool read only the letter
+    // grades and the leaderboard, so a seller we had paid three times and that check_before_paying
+    // called "verified" came back here as "Never bought from": two tools, two answers, one seller.
+    const v = sellerOf(pf, host);
+    const LIGHT = { green: "CLEAR", yellow: "HOLD", red: "ABORT", gray: "UNRATED" };
+    const pre = v ? {
+      verdict: LIGHT[v.light] || "UNRATED",
+      confidence: v.confidence || (v.receipts ? "verified" : v.checked_live ? "checked" : "unproven"),
+      confidence_basis: v.confidence_basis || null,
+      as_of: pf.generated || null,
+      more: "check_before_paying gives the reasons behind this verdict",
+    } : null;
+    const paidFor = v && (v.settled_payments || 0) > 0 ? {
+      times_paid: (v.history && v.history.times_paid) || v.settled_payments,
+      delivered_in_full: v.delivered || 0,
+      graded_accurate: v.accurate || 0,
+      disputed: v.disputes || 0,
+      first_paid: (v.history && v.history.first_paid) || null,
+      last_paid: (v.history && v.history.last_paid) || null,
+      last_result: (v.history && v.history.last_verdict) || null,
+    } : null;
+    const page = v && v.page ? `https://whatagentsbuy.com/s/${v.host || host}` : null;
+    const writeUp = v && v.published_check ? { ...v.published_check,
+      note: "Our published check of this seller. A finding in the write-up may not be reflected in a grade." } : null;
+    if (!grades.length && !lb && !paidFor && !writeUp) {
       return {
         found: false,
         host,
         note: "Never bought from and no settlement measured. Absence of a grade is not a bad grade.",
+        pre_payment_check: pre,
+        seller_page: page,
       };
     }
     return {
       found: true,
       host,
+      our_test_purchases: paidFor,
+      published_check: writeUp,
+      pre_payment_check: pre,
+      seller_page: page,
       grades: grades.map((g) => ({
         grade: g.grade,
         behaviour_graded: g.graded_on,
@@ -440,7 +511,9 @@ export async function runTool(name, args, fetchJson = siteJson) {
       how_to_read:
         "A grade covers one named behaviour, not a vendor, so one service can hold two. " +
         "Organic Demand Score measures shape and not honesty: read it beside top_buyer_share, " +
-        "because a wash trader would optimise exactly the quantities it rewards.",
+        "because a wash trader would optimise exactly the quantities it rewards. " +
+        "our_test_purchases counts calls we paid for ourselves and what came back; a seller can have those " +
+        "and no letter grade, because a letter grade is only issued for a named finding.",
     };
   }
 
@@ -562,7 +635,7 @@ export async function runTool(name, args, fetchJson = siteJson) {
     ]);
     const pfs = (pf && pf.sellers) || {};
     const verdictOf = (host) => {
-      const v = pfs[host];
+      const v = pfs[host] || pfs["www." + bareHost(host)] || pfs[bareHost(host)];
       if (!v) return { verdict: "UNRATED", light: "gray", confidence: "unproven", score: null };
       return {
         verdict: PF_LABEL[v.light] || String(v.light).toUpperCase(), light: v.light,
@@ -668,12 +741,18 @@ export async function runTool(name, args, fetchJson = siteJson) {
       ranked: (c.sellers || []).slice(0, limit).map((s) => ({
         host: s.host, returned: s.value, off_by: s.deviation, unit: c.unit,
         price_usdc: s.price_usdc, verdict: s.verdict,
+        measured_at: s.measured_at || corpus.measured_at || null,
       })),
       how_to_use:
         "Every seller here we PAID, and graded its returned value against a primary source it cannot get " +
         "through these vendors. Ranked by accuracy (deviation), then price, so the top rows are the cheapest " +
-        "accurate sellers. Still call preflight(host) and read the live 402 before paying.",
-      as_of: corpus.generated,
+        "accurate sellers. Each row says when it was measured; a seller can have changed since. Still call " +
+        "preflight(host) and read the live 402 before paying.",
+      // The day the calls were made, not the day the file was rewritten. Until 12/17/26 this said today's
+      // date for 76 rows measured on 8/17.
+      as_of: corpus.measured_at || corpus.generated,
+      measured_at: corpus.measured_at || null,
+      file_written: corpus.generated,
     };
   }
 
@@ -682,7 +761,7 @@ export async function runTool(name, args, fetchJson = siteJson) {
     if (!host) throw new Error("url is required");
 
     const pf = await fetchJson("/api/preflight.json");
-    const v = (pf.sellers || {})[host] || null;
+    const v = sellerOf(pf, host);
     const LABEL = { green: "CLEAR", yellow: "HOLD", red: "ABORT", gray: "UNRATED" };
     const ALWAYS =
       "Whatever this says, read the payTo and the amount out of the live 402 on every call and sign against " +
@@ -762,9 +841,13 @@ export async function runTool(name, args, fetchJson = siteJson) {
       // The differentiator over probe-only checkers: this verdict is backed by real
       // payments to this exact seller, not an inspection of its 402 challenge.
       payment_history: v.history || null,
+      // The write-up of our check of this seller, when one is published. Read it: a finding described
+      // there is not always something the light can carry.
+      ...(v.published_check ? { published_check: { ...v.published_check,
+        note: "Our published check of this seller. A finding in the write-up may not be reflected in the verdict above." } } : {}),
       ...(detail ? { detail_checks: detail } : {}),
       // Only when the page exists: an agent following a 404 is the W1 bug again.
-      seller_page: v.page ? `https://whatagentsbuy.com/s/${host}` : null,
+      seller_page: v.page ? `https://whatagentsbuy.com/s/${v.host || host}` : null,   // the page is filed under the row's own spelling
       always: ALWAYS,
       as_of: pf.generated,
     };
@@ -990,7 +1073,18 @@ export default async function handler(req, res) {
             "that overrides everything: read the payTo and amount from the live 402 and sign against " +
             "those, never a listing. How every grade and verdict here is produced, with the weights, " +
             "sources and tolerances: https://whatagentsbuy.com/grading. Older tool names (preflight, get_service, top_services, " +
-            "most_accurate, is_organic, list_traps, market_summary, market_pulse) still work.",
+            "most_accurate, is_organic, list_traps, market_summary, market_pulse) still work. " +
+            "SELL on x402, or want a seller checked before you rely on it? Order an independent paid check " +
+            "for $1 in one call: GET https://whatagentsbuy.com/x402/check?host=<hostname>&src=mcp and pay the x402 " +
+            "quote (1 USDC on Base); the order is tied to that host, no form needed. " +
+            "A full check is $5 (add &plan=full to that call): up to 10 routes, two calls each, one free re-test " +
+            "after a fix, a second check at day 30 and a demand report, bought ahead of $1 orders. " +
+            "Or send 1 USDC on Base to " +
+            "0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A, then open a submission with the transaction hash " +
+            "(https://whatagentsbuy.com/submit). Paid checks go first; the fee pays for the check, never " +
+            "for the grade. Only test calls that cost $0.10 or less are bought, so do not order a check of a " +
+            "service whose cheapest paid call costs more. " +
+            "Questions or a correction: POST a message to https://whatagentsbuy.com/api/contact.",
         }));
       } else if (method === "notifications/initialized" || method === "notifications/cancelled") {
         // nothing to do, and nothing to reply to

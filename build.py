@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build touchstone.neilkpatel.com: Neil's live feed on the agent economy.
+"""Build whatagentsbuy.com (it began as touchstone.neilkpatel.com): Neil's live feed on the agent economy.
 
 Feed-first. The graded directory survives as the receipts tab (frozen snapshot
 until the sweep is revived). RSS at /feed.xml.
@@ -10,6 +10,7 @@ RSS_ITEMS = 50
 from urllib.parse import urlparse
 import preflight
 import leaderboard as _lbm
+import submissions as _subm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -27,6 +28,24 @@ if not os.environ.get("WAB_SKIP_TESTS"):
     print(_t.stdout.strip().splitlines()[-1] + " (tests)")
 D = json.load(open(os.path.join(HERE, "data", "latest.json")))
 FEED = json.load(open(os.path.join(HERE, "data", "feed.json")))
+# 12/16/26: the posts that wear gold, because someone paid for the check they report (submissions.gold_posts).
+_GOLD_POSTS = _subm.gold_posts(_subm.load())
+_GOLD_TAG = '<span class="tag gold">Commissioned check</span>'
+
+
+def _no_goods(p):
+    """A paid check where calls were bought and none delivered (read from the post's own facts)."""
+    f = p.get("facts") or {}
+    return bool(f.get("calls_bought")) and f.get("delivered") == 0
+
+
+def _caution_tag(p):
+    if _no_goods(p) and (p.get("facts") or {}).get("confirmed"):
+        return ('<span class="tag warn" title="We paid and nothing came back, on two separate rounds.">'
+                'Warning: paid, nothing came back, twice</span>')
+    return ('<span class="tag caution" title="We paid and nothing came back. Not yet confirmed by a second round.">'
+            'Caution: paid, nothing came back</span>' if _no_goods(p) else "").replace(
+        "Not yet confirmed by a second round.", "Confirmed on a second round." if (p.get("facts") or {}).get("confirmed") else "Not yet confirmed by a second round.")
 NOTES = json.load(open(os.path.join(HERE, "data", "notes.json")))
 _sv = os.path.join(HERE, "data", "services.json")
 SERVICES = json.load(open(_sv)) if os.path.exists(_sv) else {}
@@ -90,6 +109,10 @@ try:
             with urllib.request.urlopen(_rq, timeout=30) as _r:
                 _page = json.load(_r)
             for _e in _page:
+                # 12/17/26: a row written by the contact form holds a stranger's message in `task`. It is not
+                # usage, and it must never reach a counter or a published file, so it stops here.
+                if _e.get("tool") == "contact":
+                    continue
                 try:
                     _tms = int(datetime.datetime.fromisoformat(_e["ts"]).timestamp() * 1000) if _e.get("ts") else 0
                 except Exception:
@@ -100,7 +123,9 @@ try:
                     "host": _e.get("host"), "task": _e.get("task"),
                     "verdict": _e.get("verdict"), "confidence": _e.get("confidence"),
                     "method": _e.get("method"), "status": _e.get("status"),
-                    "subject": _e.get("host") or _e.get("task")})
+                    # `task` on a paid row is "tx:...|payer:..."; that is a ledger reference, not a subject
+                    "subject": _e.get("host") or (None if str(_e.get("task") or "").startswith(("tx:", "payer:"))
+                                                  else _e.get("task"))})
             if len(_page) < _SB_PAGE:
                 break
             _before = _page[-1]["id"]
@@ -117,7 +142,8 @@ if _DURABLE:
     _AGENT_HITS = [h for h in _AGENT_HITS if (h.get("ts") or 0) < _dstart] + _DURABLE
 
 _TOOLING_CLIENTS = {"curl", "wget", "unknown", "python-urllib", "python-requests",
-                    "whatagentsbuy-x402", "touchstone-probe", "vercel", "go-http-client", "-", None}
+                    "whatagentsbuy-x402", "touchstone-probe", "whatagentsbuy-probe", "vercel", "go-http-client",
+                    "-", None}
 # Our own liveness probes (the watchdog heartbeat and any capture-* / *-audit-probe
 # test hit) share these prefixes; they must never count as agent usage.
 _SYNTHETIC_PREFIXES = ("wab-watchdog", "capture-", "priority-audit", "capture-recheck")
@@ -133,6 +159,122 @@ AGENT_WEEK_HITS = len(_agent_week)
 AGENT_WEEK_CLIENTS = len({h.get("client") for h in _agent_week})
 
 SITE = "https://whatagentsbuy.com"
+
+# --- late slots (12/17/26) -------------------------------------------------------------------------------------
+# Several pages are written long before the build knows which sellers get a /s/<host> page: the home page, the
+# leaderboard, every post. Until 12/17/26 that meant the leaderboard linked each seller to a block explorer and
+# never to its own page, and a post linked /s/<host> whether or not the page existed. A piece of a page that
+# needs an answer the build only has later is written as a slot: late(fn) returns a token, write() holds any
+# page that carries one, and flush_late() fills the slots and writes the held pages once the answer exists.
+_LATE_FNS, _LATE_HELD, _LATE_DONE = [], [], [False]
+
+
+def late(fn):
+    """A slot filled at flush_late(). `fn` takes nothing and returns HTML (or text already safe where it sits)."""
+    if _LATE_DONE[0]:
+        return fn()
+    _LATE_FNS.append(fn)
+    return f"[[late:{len(_LATE_FNS) - 1}]]"
+
+
+def _fill_late(s):
+    return re.sub(r"\[\[late:(\d+)\]\]", lambda m: str(_LATE_FNS[int(m.group(1))]()), s)
+
+
+def svc_name(host, name):
+    """A seller's name for a table row: a link to its page on this site when this build writes one, plain text
+    when it does not. For pages built before the set of seller pages is known."""
+    safe = html.escape(name or "")
+    return late(lambda: (f'<a class="lbname" href="/s/{html.escape(host)}">{safe}</a>'
+                         if host and host in _SVC_PAGE_SET else f'<span class="lbname">{safe}</span>'))
+
+
+def svc_page(host, inner, before="", after=""):
+    """`inner` as a link to /s/<host>, wrapped in `before` and `after`, or nothing at all when the page does
+    not exist. `inner` is HTML."""
+    return late(lambda: (f'{before}<a href="/s/{html.escape(host)}">{inner}</a>{after}'
+                         if host and host in _SVC_PAGE_SET else ""))
+
+
+# --- meta descriptions (12/17/26) ---------------------------------------------------------------------------------
+# The description tag ran 229 to 588 characters, so a search result showed whatever the first 155 happened to
+# be, cut mid-word. Every page now carries a short one written to be read whole. og:description is separate and
+# keeps the long text (a link preview has room for it).
+META_MAX = 155
+
+
+def meta_fit(text, limit=META_MAX):
+    """`text` in `limit` characters or fewer: as it is when it fits, otherwise the whole sentences that fit,
+    otherwise the opening cut at a word with an ellipsis."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(t) <= limit:
+        return t
+    out = ""
+    for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'$])", t):
+        if len(out) + len(s) + (1 if out else 0) > limit:
+            break
+        out = f"{out} {s}".strip()
+    if len(out) >= 50:
+        return out
+    cut = t[:limit - 1]
+    cut = cut[:cut.rfind(" ")] if " " in cut else cut
+    return cut.rstrip(" ,;:.-") + "\u2026"
+
+# --- the paid x402 routes: one table, api/_routes.js ----------------------------------
+# Two routes have their own handler files (service, check). The rest are served by
+# api/x402/_paid.js, which is reachable ONLY when the entry file api/x402/[fn].js exists. Until
+# that file exists this build advertises only the two, so a discovery file can never name a
+# route that would 404. Going live = create the entry file, build, deploy.
+def _money(v):
+    """A price for a person to read: whole dollars bare ($1), otherwise at least two decimals ($0.10, $0.25) and
+    as many as the number needs ($0.005). 12/16/26: the 10 cent routes printed as $0.1."""
+    if float(v) == int(v):
+        return str(int(v))
+    t = f"{v:.6f}".rstrip("0")
+    return t if len(t.split(".")[1]) >= 2 else f"{v:.2f}"
+
+
+def _x402_route_table():
+    _src = open(os.path.join(HERE, "api", "_routes.js")).read()
+    return json.loads(_src.split("/*ROUTES-JSON-START*/")[1].split("/*ROUTES-JSON-END*/")[0])
+
+
+X402_ROUTES_ALL = _x402_route_table()
+_X402_PRICE = {_r["name"]: _r["price"] for _r in X402_ROUTES_ALL}      # copy that states a price reads it here
+X402_NEW_LIVE = os.path.exists(os.path.join(HERE, "api", "x402", "[fn].js"))
+X402_ROUTES = [_r for _r in X402_ROUTES_ALL if _r.get("own_file") or X402_NEW_LIVE]
+X402_GENERATED = [_r for _r in X402_ROUTES if not _r.get("own_file")]
+
+
+def _x402_example(r):
+    from urllib.parse import urlencode
+    q = urlencode({k: v["example"] for k, v in (r.get("params") or {}).items() if "example" in v})
+    return f"{SITE}/x402/{r['name']}" + (f"?{q}" if q else "")
+
+
+def _x402_price(r):
+    return "$" + _money(r["price"])
+
+
+_FREE_NOTE_HTML = (
+    '<p class="note dim">The agent-facing surface is free on purpose. This site argues that measurements\n'
+    'should be checkable by anyone, and putting a paywall in front of the machines would contradict it.</p>')
+_PAID_ROUTES_HTML = ""
+if X402_NEW_LIVE:
+    _FREE_NOTE_HTML = (
+        '<p class="note dim">The tools above and every data file here are free on purpose. This site argues that '
+        'measurements should be checkable by anyone, so nothing is sold here that is not also published free. '
+        'The <a href="#paid">paid routes</a> sell convenience only: the same data, joined into one answer, for '
+        'software that pays per call.</p>')
+    _PAID_ROUTES_HTML = (
+        '<h3 id="paid">Paid routes (x402)</h3>\n'
+        '<p>For agents and bots that pay per call. Each route is one answer built from the free files on this '
+        'page, priced in USDC on Base. A bad request, an unknown route and a question we cannot answer are never '
+        'charged: the payment is verified, the answer is built, and only then is it settled. The free menu, with a '
+        'working example for every route, is at <a href="/x402/menu"><code>/x402/menu</code></a>.</p>\n'
+        '<ul>\n' + "\n".join(
+            f'<li><code>/x402/{html.escape(_r["name"])}</code> <b>{_x402_price(_r)}</b>: {html.escape(_r["title"])}. '
+            f'{html.escape(_r["description"])}</li>' for _r in X402_ROUTES) + '\n</ul>\n\n')
 # The advertised MCP tool set. Every "N tools" on the site derives from this so a
 # page cannot say five while tools/list says seven (2026-09-09 evaluation, W3).
 # tests.py checks it against the TOOLS array in api/mcp.js.
@@ -323,6 +465,19 @@ def stamp_html(p):
                 f'<span class="stamp-top">GRADE</span>'
                 f'<span class="stamp-letter">{html.escape(g)}</span>'
                 f'<span class="stamp-bot">VERIFIED</span></div>')
+    # A check someone paid for IS a purchase, with no letter on it. It wore "KEY INSIGHT", the stamp of a
+    # post that was never a purchase (Neil, 12/17/26: "is that expected or should they show the grades").
+    if "paid-check" in (p.get("tags") or []) and _no_goods(p):
+        _conf = bool((p.get("facts") or {}).get("confirmed"))
+        # Confirmed on a second round: a red ERROR, and still no letter (Neil, 12/17/26: an F "feels super
+        # harsh"; a letter grades what was delivered, and nothing was). Unconfirmed stays an amber CAUTION.
+        return (f'<div class="stamp {"s-f" if _conf else "s-c"}" role="img" aria-label="{"Error" if _conf else "Caution"}: paid, nothing came back">'
+                f'<span class="stamp-top">{"ERROR" if _conf else "CAUTION"}</span><span class="stamp-letter stamp-word">NO GOODS</span>'
+                f'<span class="stamp-bot">{"confirmed" if (p.get("facts") or {}).get("confirmed") else "unconfirmed"}</span></div>')
+    if "paid-check" in (p.get("tags") or []):
+        return ('<div class="stamp s-insight" role="img" aria-label="A paid check, no letter grade">'
+                '<span class="stamp-top">PAID</span><span class="stamp-letter stamp-word">CHECK</span>'
+                '<span class="stamp-bot">no letter</span></div>')
     _k = {"study": ("KEY", "INSIGHT", "", "s-insight"),
           "news":  ("", "NEWS", "not graded", "s-news")}.get(p.get("kind"))
     if not _k:
@@ -353,6 +508,10 @@ def post_summary(p):
     """
     pid = html.escape(p["id"])
     tags = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in p.get("tags", [])[:4])
+    if p.get("pinned"):
+        tags = '<span class="tag pinned">Pinned</span>' + tags
+    if p["id"] in _GOLD_POSTS:
+        tags = _GOLD_TAG + _caution_tag(p) + tags
     subject = ""
     if p.get("api", {}).get("name"):
         subject = f'<div class="sumsub">{html.escape(p["api"]["name"])}</div>'
@@ -365,7 +524,7 @@ def post_summary(p):
                  f'<span class="vdetail">quoted {html.escape(v.get("quoted", "?"))}'
                  f' &middot; charged {html.escape(v.get("charged", "?"))}</span></div>')
     lede = f'<p class="lede">{html.escape(p["lede"])}</p>' if p.get("lede") else ""
-    return (f'<article class="post sum" data-kind="{_tab_kind(p)}" id="{pid}">'
+    return (f'<article class="post sum{" gold" if p["id"] in _GOLD_POSTS else ""}" data-kind="{_tab_kind(p)}" id="{pid}">'
             f'<div class="phead"><a class="pdate" href="/p/{pid}">{html.escape(p.get("ts", ""))}</a>{tags}</div>'
             f'{stamp_html(p)}'
             f'<h2 class="ptitle"><a href="/p/{pid}">{html.escape(p.get("title", ""))}</a></h2>'
@@ -376,6 +535,9 @@ def post_summary(p):
 
 def post_html(p, first=False):
     tags = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in p.get("tags", []))
+    gold = " gold" if p["id"] in _GOLD_POSTS else ""
+    if gold:
+        tags = _GOLD_TAG + _caution_tag(p) + tags
     receipt = (f'<div class="receipt">Receipts: {html.escape(p["receipt"])}</div>'
                if p.get("receipt") else "")
     link = ""
@@ -418,7 +580,9 @@ def post_html(p, first=False):
         _path = f'<code>{html.escape(_a["path"])}</code>' if _a.get("path") else ""
         _purp = (f'<span class="apipurpose">{html.escape(p["endpoint"])}</span>'
                  if p.get("endpoint") else "")
-        api_bar = f'<div class="apibar"><div class="apiline">{_host}{_path}</div>{_purp}</div>'
+        _ours = svc_page(_a.get("name") if is_host(_a.get("name")) else "", "its page here: check, grade, receipts",
+                         '<span class="apiours">', '</span>')
+        api_bar = f'<div class="apibar"><div class="apiline">{_host}{_path}{_ours}</div>{_purp}</div>'
     req_block = ""
     if p.get("request"):
         _rq = p["request"]
@@ -441,8 +605,8 @@ def post_html(p, first=False):
             print(f"  WARNING: {p['id']} has {len(p['bullets'])} bullets; hard cap is 3, extras dropped")
         bullets = ("<ul class=\"blist\">" + "".join(f"<li>{html.escape(b)}</li>"
                    for b in p.get("bullets", [])[:3]) + "</ul>") if p.get("bullets") else ""
-        title = (f'<h2 class="ptitle"><span class="pnum">Payment #{p.get("n", "?"):02d}</span>'
-                 f'{html.escape(p.get("title", ""))}</h2>')
+        title = (f'<h1 class="ptitle"><span class="pnum">Payment #{p.get("n", "?"):02d}</span>'
+                 f'{html.escape(p.get("title", ""))}</h1>')
         stamp = stamp_html(p)
         api = api_bar
         lede = f'<p class="lede">{html.escape(p["lede"])}</p>' if p.get("lede") else ""
@@ -453,7 +617,7 @@ def post_html(p, first=False):
             note = f'<p class="rnote">{html.escape(r["note"])}</p>' if r.get("note") else ""
             repro = (f'<details class="repro"><summary>Run this payment yourself</summary>'
                      f'{note}<pre><code>{html.escape(r["cmd"])}</code></pre></details>')
-        return f'''<article class="post pay" id="{html.escape(p["id"])}">
+        return f'''<article class="post pay{gold}" id="{html.escape(p["id"])}">
 <div class="phead"><a class="pdate" href="/p/{html.escape(p["id"])}">{html.escape(p["ts"])}</a>{tags}</div>
 {stamp}{title}{api}{lede}{badge}{bullets}<div class="clearfix"></div>
 <details class="detail"{" open" if first else ""}><summary><span class="dlabel">Receipts and detail</span><span class="dhint">{"click to hide" if first else "click to expand"}</span></summary>
@@ -469,7 +633,7 @@ def post_html(p, first=False):
         paras = f"<p>{html.escape(chunks[0])}</p>" + pull + "".join(
             f"<p>{html.escape(t)}</p>" for t in chunks[1:])
     stamp2 = stamp_html(p)
-    heading = f'<h2 class="ptitle">{html.escape(p["title"])}</h2>' if p.get("title") else ""
+    heading = f'<h1 class="ptitle">{html.escape(p["title"])}</h1>' if p.get("title") else ""
     lede_html = f'<p class="lede">{html.escape(p["lede"])}</p>' if p.get("lede") else ""
     blist = ""
     if p.get("bullets"):
@@ -484,7 +648,7 @@ def post_html(p, first=False):
         tail = (f'<details class="detail"{" open" if first else ""}>'
                 f'<summary><span class="dlabel">Receipts and detail</span>'
                 f'<span class="dhint">{hint}</span></summary>{tail}</details>')
-    return f'''<article class="post" id="{html.escape(p["id"])}">
+    return f'''<article class="post{gold}" id="{html.escape(p["id"])}">
 <div class="phead"><a class="pdate" href="/p/{html.escape(p["id"])}">{html.escape(p["ts"])}</a>{tags}</div>
 {stamp2}{heading}{api_bar}{lede_html}{paras}{blist}<div class="clearfix"></div>
 {tail}
@@ -492,7 +656,15 @@ def post_html(p, first=False):
 
 
 _warn_unnamed_subject(FEED)
-posts_html = "".join(post_summary(p) for p in FEED)
+# A post marked "pinned": true leads the homepage feed (Neil 12/3/26, for the $1 check fee post).
+# Only the homepage order changes; RSS, post pages and every list elsewhere stay newest first.
+# 12/16/26 (Neil: "pin the commissioned checks to the top of the page so those cards show up first"): the
+# write-ups of current commissioned checks come first (submissions.lead_posts: newest check first, at most
+# three, only while the check is within its 30 days), then the pinned post, then the rest newest first.
+_LEAD = _subm.lead_posts(_subm.load(), TODAY)
+FEED_HOME = sorted(FEED, key=lambda p: (_LEAD.index(p["id"]) if p["id"] in _LEAD else len(_LEAD),
+                                        not p.get("pinned")))
+posts_html = "".join(post_summary(p) for p in FEED_HOME)
 
 _n_graded = len([x for x in FEED if x.get('grade') and x['grade'].upper() != 'UNGRADED'])
 
@@ -552,6 +724,48 @@ if _tk:
 _hero = ""
 _why_totals = ""
 _x402_promo = ""
+
+# 12/3/26: the $1 check fee. Sellers are the side that shows up (17 submissions a week), so the
+# homepage says how to pay in two steps, first thing under the masthead, instead of only behind
+# the Submit link in the menu.
+# Neil, same day: "put a box around it and make it much more apparent". A full boxed panel with
+# the two steps and a copy button for the wallet, not a one-line strip.
+# 12/16/26, Neil, looking at the page: "lots of content up top before you get to the reviews", "the sell on x402
+# get checked one is super important but maybe we want to streamline this a little bit". Still a box, still
+# first, but one row: the pitch and one button. The two steps, the wallet and the one-call route are one click
+# down, inside the same box.
+# 12/17/26: a function, so the copy of this box on /about can tag its one-call link (src=about). With no src
+# it is the box as it always was, which is what the home page shows.
+def _seller_callout(src=None):
+    return (
+    f'<section class="sellbox sellcallout" aria-label="Get your x402 service checked">'
+    f'<div class="sellrow"><div class="selltext">'
+    f'<p class="sellh"><span class="sellkicker">For sellers</span>Sell on x402? Get checked for ${_subm.FEE_USDC:g}.</p>'
+    f'<p class="sellsub">I buy from your service with a real wallet and publish what happened. The fee pays for '
+    f'the check, never for the grade.</p></div>'
+    f'<div class="sellacts"><a class="sellbtn" href="/submit">Get checked &rarr;</a></div></div>'
+    f'<details class="sellhow"><summary>How to pay: two steps, or one call from an agent</summary>'
+    f'<ol class="sellsteps">'
+    f'<li><b>Send {_subm.FEE_USDC:g} USDC on {_subm.FEE_NETWORK}</b> to '
+    f'<code class="wallet">{_subm.PAY_TO}</code> '
+    f'<button type="button" class="copybtn" data-copy="{_subm.PAY_TO}" '
+    f'onclick="navigator.clipboard&amp;&amp;navigator.clipboard.writeText(this.dataset.copy);'
+    f'this.textContent=\'Copied\'">Copy</button></li>'
+    f'<li><b>Open a submission</b> and paste the transaction hash into the fee field.</li>'
+    f'</ol>'
+    # 12/10/26: the first fee arrived as a bare transfer from an agent wallet that never filed
+    # anything. /x402/check takes the hostname and the dollar in the same call.
+    f'<p class="sellsub">Running an agent? It can order and pay in one call: '
+    f'<code>{html.escape(_subm.order_url(SITE, src=src))}</code> (x402, ${_subm.FEE_USDC:g} USDC on {_subm.FEE_NETWORK}).</p>'
+    f'<p class="sellsub">Paid checks go first, and the aim is the same day. I only buy test calls that cost '
+    f'${_subm.MAX_TEST_USDC:.2f} or less.</p>'
+    f'<p class="sellcta"><a class="sellbtn ghost" href="{_subm.FORM}" rel="noopener">Open a submission &rarr;</a>'
+    f'<a class="sellmore" href="/submit">How it works, and the queue</a></p>'
+    f'</details>'
+    f'</section>')
+
+
+_SELLER_CALLOUT = _seller_callout()
 if LB:
     _w1 = LB["windows"]["1d"]
     _top = _w1["rows"][0] if _w1["rows"] else None
@@ -588,26 +802,23 @@ if LB:
         '</div>'
         '</div>'
         f'<div class="heroline"><p>{_heroline} '
-        '<a class="heromcp" href="/api#mcp">Free MCP server for your agent &rarr;</a></p></div>'
+        '<a class="heromcp" href="/api#mcp">Free MCP server for your agent &rarr;</a> '
+        '<a class="heromcp" href="/submit">Sell on x402? Get checked for $1 &rarr;</a></p></div>'
         '</div>')
 
     # The homepage's big front door to the live x402 dashboard. /x402 is one of the
     # most-visited pages, so this puts it right under the masthead as an unmissable,
     # clickable card instead of a nav link people have to hunt for.
+    # 12/16/26: one strip, not a banner. Same three numbers, same link; the sentence about what the dashboard
+    # is lives on the dashboard.
     _x402_promo = (
-        f'<a class="x402promo" href="/x402" aria-label="Open the live x402 market dashboard">'
-        f'<div class="x402p-l">'
-        f'<div class="x402p-eyebrow"><span class="livedot"></span>LIVE &middot; THE x402 MARKET</div>'
-        f'<div class="x402p-h">The x402 dashboard</div>'
-        f'<p class="x402p-sub">Every USDC payment agents make on Base and Solana, swept every day. '
-        f'See what the whole market is actually paying for, and how much of it is real demand.</p>'
-        f'<span class="x402p-cta">Open the live dashboard &rarr;</span>'
-        f'</div>'
-        f'<div class="x402p-r">'
-        f'<div class="x402p-num"><b>${_w1["total_usdc"]:,.0f}</b><span>settled in the last 24 hours</span></div>'
-        f'<div class="x402p-sub2"><b>{_w1["total_settlements"]:,}</b> payments &middot; '
-        f'<b>{len(O):,}</b> services tracked</div>'
-        f'</div></a>'
+        f'<a class="x402promo slim" href="/x402" aria-label="Open the live x402 market dashboard">'
+        f'<span class="x402p-eyebrow"><span class="livedot"></span>LIVE &middot; THE x402 MARKET</span>'
+        f'<span class="x402p-fig"><b>${_w1["total_usdc"]:,.0f}</b> settled in the last 24 hours</span>'
+        f'<span class="x402p-sub2"><b>{_w1["total_settlements"]:,}</b> payments &middot; '
+        f'<b>{len(O):,}</b> services tracked</span>'
+        f'<span class="x402p-cta">Open the dashboard &rarr;</span>'
+        f'</a>'
         f'<p class="x402p-stamp">Tracked seller-wallet receipts &middot; Base + Solana &middot; '
         f'full UTC day {LB["last_day"]} &middot; <a href="#why-totals">why totals differ</a></p>')
 
@@ -758,7 +969,7 @@ _mcpbar = (
     '</div>')
 
 compact_rows = []
-for _p in FEED:
+for _p in FEED_HOME:
     _g = _p.get("grade")
     if _g and _g.upper() == "UNGRADED":
         _chip = '<span class="cg cg-u">&mdash;</span>'
@@ -824,7 +1035,7 @@ for p in pays_sorted:
     led_rows.append(f'''<tr>
 <td class="l-g"><span class="g g{letter}">{html.escape(g)}</span></td>
 <td class="l-s"><a href="/p/{html.escape(p["id"])}">{html.escape(svc)}</a>
-<span class="sub">{html.escape(p.get("endpoint") or p.get("title", ""))}</span></td>
+<span class="sub">{html.escape(p.get("endpoint") or p.get("title", ""))}</span>{svc_page(svc if is_host(svc) else "", "seller page", '<span class="sub">', '</span>')}</td>
 <td class="l-sc">{html.escape(scope)}</td>
 <td class="l-v">{verdict}</td>
 <td class="num">{html.escape(v["quoted"]) if v.get("quoted") else "&mdash;"}</td>
@@ -872,7 +1083,16 @@ for _i, _p in enumerate(pays_sorted[:20], 1):
         _item["reviewBody"] = f'{_v["call"]}. Quoted {_v.get("quoted")}, charged {_v.get("charged")}.'
     _ld_items.append(_item)
 
+# 12/17/26: WebSite and Organization, so a search engine has the site's name and publisher as data and not only as
+# a masthead. No SearchAction: the search box reads a JSON index in the page and has no URL a crawler could call.
 _ld = {"@context": "https://schema.org", "@graph": [
+    {"@type": "WebSite", "@id": f"{SITE}/#website", "url": f"{SITE}/", "name": "What Agents Buy",
+     "alternateName": "whatagentsbuy.com", "inLanguage": "en",
+     "description": ("Independent reviews of the x402 APIs that AI agents pay for: each one bought from with a "
+                     "real wallet, graded A to F, with the receipt published."),
+     "publisher": {"@id": f"{SITE}/#org"}},
+    {"@type": "Organization", "@id": f"{SITE}/#org", "name": "What Agents Buy", "url": f"{SITE}/",
+     "logo": f"{SITE}/apple-touch-icon.png", "founder": PERSON, "sameAs": [_subm.REPO]},
     {"@type": "Dataset",
      "name": "What Agents Buy — x402 settlement tape",
      "description": ("Daily USDC settlement on Base for x402 endpoints, swept directly from chain "
@@ -881,6 +1101,8 @@ _ld = {"@context": "https://schema.org", "@graph": [
      "creator": PERSON,
      "license": "https://creativecommons.org/licenses/by/4.0/",
      "isAccessibleForFree": True,
+     "distribution": [{"@type": "DataDownload", "encodingFormat": "application/json",
+                       "contentUrl": f"{SITE}/api/leaderboard.json"}],
      "measurementTechnique": "Base JSON-RPC USDC Transfer logs, swept per seller address",
      "temporalCoverage": (f'{LB["first_day"]}/{LB["last_day"]}' if LB else ""),
      "variableMeasured": ["USDC settled", "settlement count", "distinct paying wallets",
@@ -952,6 +1174,42 @@ if len(_tape_have) >= 2:
                           " (a missed day cannot be recovered, the sweep reads a rolling 24 hours)")
 
 # --- revenue leaderboard ------------------------------------------------------
+# Money is counted by payment address. When more than one hostname advertises an
+# address, the row is named after one of them but the dollars are everything paid
+# there. The chip used to say only "shared wallet"; it now says how many hosts and
+# how many different names, and lists them, so a reader can tell one site under two
+# hostnames from several sites pooled behind one wallet. It states which hostnames
+# advertise the address and nothing about who owns them.
+def _shared_others(r):
+    """'a.com, b.com and 3 more' for the other hosts advertising this row's address."""
+    others = r.get("shared_hosts") or []
+    more = (r.get("shared_host_count") or 0) - 1 - len(others)
+    return ", ".join(html.escape(h) for h in others) + (f" and {more} more" if more > 0 else "")
+
+
+def _shared_chip(r):
+    if not r.get("shared_wallet"):
+        return ""
+    n, k = r.get("shared_host_count"), r.get("shared_names") or 1
+    if not n:      # a leaderboard.json written before the counts existed
+        return ' <span class="lbshare" title="several listings share this wallet">shared wallet</span>'
+    label = f"shared by {n} hosts" + (f", {k} names" if k > 1 else "")
+    title = (f"This payment address is also advertised by {_shared_others(r)}. "
+             "The dollars are the total for the address.")
+    return f' <span class="lbshare" title="{title}">{label}</span>'
+
+
+def _shared_sentence(r):
+    """For a service page. Lowercase on purpose: the caller joins and capitalizes the line."""
+    n, k = r.get("shared_host_count"), r.get("shared_names") or 1
+    if not n:
+        return ('<b>shares a payment wallet with other listings</b>, so brands that look '
+                'independent may be one operator')
+    return (f'<b>its payment address is also advertised by {n - 1} other host{"s" if n - 1 != 1 else ""}</b> '
+            f'({_shared_others(r)}; {k} site name{"s" if k != 1 else ""} in all), so the dollars here are the '
+            'total paid to that address and cannot be split between them')
+
+
 def _lb_table(win):
     rows = win["rows"]
     if not rows:
@@ -963,12 +1221,16 @@ def _lb_table(win):
         _bg = BOUGHT_GRADE.get(r["host"]) or []
         grade = ("".join(f'<span class="g g{g[0]}">{html.escape(g)}</span>' for g in _bg)
                  if _bg else '<span class="lbdash">&mdash;</span>')
-        shared = ' <span class="lbshare" title="several listings share this wallet">shared wallet</span>' if r.get("shared_wallet") else ""
-        tick = f'${r["avg_ticket"]:,.4f}' if r.get("avg_ticket") else "&mdash;"
+        shared = _shared_chip(r)
+        tick =f'${r["avg_ticket"]:,.4f}' if r.get("avg_ticket") else "&mdash;"
         # the shape of the money in one word, with the concentration behind it
         _d = r.get("demand")
         _t1 = r.get("top_payer_share")
         _dt = f' title="top buyer holds {_t1*100:.0f}% of the dollars"' if _t1 is not None else ""
+        _sf = r.get("seller_funded")
+        if _sf:
+            _dt = (f' title="on {html.escape(_sf["day"])}, {_sf["share"]*100:.0f}% of its dollars came from '
+                   f'wallets it sent USDC to before they first paid it"')
         dem = (f'<span class="dem d-{_d.replace(chr(32), chr(45))}"{_dt}>{html.escape(_d)}</span>'
                if _d else '<span class="dim">&mdash;</span>')
         # Organic Demand Score: one number for the shape of the demand, with the
@@ -992,7 +1254,7 @@ def _lb_table(win):
             '<tr>'
             f'<td class="lbrank">{i}</td>'
             f'<td class="lbg">{grade}</td>'
-            f'<td class="lbsvc"><span class="lbname">{html.escape(r["service"])}</span>'
+            f'<td class="lbsvc">{svc_name(r.get("host"), r["service"])}'
             f'<span class="sub">{html.escape(_label)}{shared}{_wallet}</span>'
             f'<span class="lbdesc">{html.escape((SERVICES.get(r.get("host"), {}) or {}).get("desc") or "")}</span></td>'
             f'<td class="num lbrev">${r["usdc"]:,.2f}</td>'
@@ -1026,11 +1288,20 @@ if LB:
                        + _note + _lb_table(_w) + '</div>')
     leaderboard_html = ('<p class="note"><b>This ranks money, not quality.</b> Services are ordered by USDC '
                         'actually received, so appearing at the top says a service is busy, not that it is good. '
-                        'Grades come from buying, and a dash simply means we have not bought from that one yet.</p>'
+                        'Grades come from buying, and a dash simply means we have not bought from that one yet. '
+                        'A name that is a link goes to that seller&rsquo;s own page here, with its check, its grade '
+                        'and the receipts. Every seller with a page is listed at <a href="/sellers">x402 sellers</a>.</p>'
+                        '<p class="note dim"><b>Shared by N hosts</b> means more than one hostname advertises that '
+                        'payment address. Money is counted by address, so the row is the total for all of them and '
+                        'cannot be split. Often it is one site under two hostnames. Sometimes it is several sites '
+                        'behind one wallet or one settlement provider. Hover the label for the list.</p>'
                         '<p class="note dim"><b>Demand</b> is the shape of the money, not its size. '
                         '<span class="dem d-broad">broad</span> means 20 or more buyers with no single one above '
                         '35% of the dollars. <span class="dem d-one-wallet">one wallet</span> means a single wallet '
                         'holds 90% or more. <span class="dem d-thin">thin</span> means five buyers or fewer. '
+                        '<span class="dem d-seller-funded">seller-funded</span> means that on a day I measured, most '
+                        'of its dollars came from wallets the seller itself had sent USDC to before they first paid '
+                        'it; its Organic Demand Score is 0. That one is a chain fact, read in block order. '
                         'Hover a label for the top buyer&rsquo;s exact share. This is a flag, not an accusation: one '
                         'large genuine customer looks identical to a wallet paying itself, and this measurement '
                         'cannot tell them apart. These are counts of <b>wallets</b>, not of people or companies: '
@@ -1075,7 +1346,8 @@ def _fails_organic(r):
     trust it. Concentration is the honest wash-suspicion signal, already caveated
     site-wide as a flag and not an accusation."""
     ods = r.get("organic_score")
-    return (ods is not None and ods < _lbm.ODS_FLAG_BELOW) or (r.get("demand") == "one wallet")
+    return ((ods is not None and ods < _lbm.ODS_FLAG_BELOW)
+            or r.get("demand") in ("one wallet", "seller-funded"))
 
 
 def _organic_view(w):
@@ -1123,7 +1395,7 @@ def _organic_view(w):
         trs.append(
             '<tr>'
             f'<td class="lbrank">{i}</td>'
-            f'<td class="lbsvc"><span class="lbname">{html.escape(r["service"])}</span>'
+            f'<td class="lbsvc">{svc_name(r.get("host"), r["service"])}'
             f'<span class="sub">{html.escape(_label)}</span></td>'
             f'<td class="num"><span class="ods {_oc}" title="{_ot}">{_os}</span></td>'
             f'<td class="num">{r.get("payers", 0)}</td>'
@@ -1149,7 +1421,10 @@ if LB:
     for r in _infl:
         _mrank = _ovrank[id(r)]
         _npay = r.get("payers", 0)
-        if r.get("demand") == "one wallet":
+        if r.get("demand") == "seller-funded" and r.get("seller_funded"):
+            _read = (f'{r["seller_funded"]["share"] * 100:.0f}% of its dollars on {r["seller_funded"]["day"]} '
+                     f'came from wallets it had sent USDC to first')
+        elif r.get("demand") == "one wallet":
             _tp = r.get("top_payer_share")
             _share = f'{_tp * 100:.0f}%' if _tp is not None else '90%+'
             _read = f'one wallet supplied {_share} of the dollars'
@@ -1196,8 +1471,26 @@ for _p in FEED:
     _nm = (_p.get("api") or {}).get("name") or _p.get("title", "")
     if _nm not in _rail_by:
         _rail_order.append(_nm)
-        _rail_by[_nm] = {"href": _p["id"], "grades": []}
+        _rail_by[_nm] = {"href": _p["id"], "grades": [], "day": "", "gold": False}
+    if "paid-check" in (_p.get("tags") or []):
+        _rail_by[_nm]["gold"] = True          # someone paid for this check: the row is boxed in gold
     _rail_by[_nm]["grades"].append(_p["grade"])
+    # the day of the newest grade this service holds; the row links to that post
+    _day = str(_p.get("ts") or "")[:10]
+    if _day > _rail_by[_nm]["day"]:
+        _rail_by[_nm]["day"], _rail_by[_nm]["href"] = _day, _p["id"]
+
+# Newest first, each row dated (Neil, 12/17/26: "most recent to oldest and date / timestamps").
+_rail_order.sort(key=lambda n: _rail_by[n]["day"], reverse=True)
+
+
+def _rail_day(d):
+    try:
+        x = datetime.date.fromisoformat(d)
+        return f"{x.strftime('%b')} {x.day}"
+    except Exception:
+        return ""
+
 
 _rail_items = []
 for _nm in _rail_order:
@@ -1207,8 +1500,10 @@ for _nm in _rail_order:
         f'{"&mdash;" if _g.upper() == "UNGRADED" else html.escape(_g)}</span>'
         for _g in sorted(_e["grades"], key=grade_rank))
     _rail_items.append(
-        f'<a class="railrow" href="/p/{html.escape(_e["href"])}">'
-        f'<span class="rgs">{_chips}</span><span class="rn">{html.escape(_nm)}</span></a>')
+        f'<a class="railrow{" railgold" if _e["gold"] else ""}" href="/p/{html.escape(_e["href"])}"'
+        + (' title="Commissioned check: someone paid for it. Gold says nothing about how it went."' if _e["gold"] else "") + '>'
+        f'<span class="rgs">{_chips}</span><span class="rn">{html.escape(_nm)}</span>'
+        f'<span class="rd" title="{html.escape(_e["day"])}">{_rail_day(_e["day"])}</span></a>')
 rail_ledger = "".join(_rail_items) or '<p class="railempty">nothing graded yet</p>'
 
 rail_notes = "".join(
@@ -1285,21 +1580,32 @@ CSS = f'''
 :root[data-theme=dark]{{color-scheme:dark;--bg:#0d0d0d;--card:#1a1a19;--ink:#fff;--ink2:#c3c2b7;--line:#2e2e2c;
 --good:#22a94e;--warn:#fab219;--ser:#ec835a;--crit:#e05252;--accent:#5c9dff;}}
 *{{box-sizing:border-box}}
+/* 12/17/26: pages now start with a doctype, which moves browsers from quirks mode to standards mode. In quirks
+   mode a table does not take its text size, line height, weight or alignment from the page around it, and every
+   table here was laid out that way. This line keeps tables exactly as they were. Rules on .tbl and the rest
+   come later and still win. */
+table{{font-size:medium;line-height:normal;font-weight:400;font-style:normal;font-variant:normal;white-space:normal;text-align:start;color:var(--ink)}}
 html,body{{max-width:100%;overflow-x:hidden}}
 pre,code,table,img{{max-width:100%}}
 .post,.ask,.method,.find{{min-width:0}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}}
 .wrap{{max-width:1240px;margin:0 auto;padding:24px 20px 60px}}
 header{{margin-bottom:10px}}
-h1{{font-size:27px;line-height:1;margin:0 0 5px;letter-spacing:-.025em}}
-h1 .dot{{color:var(--accent)}}
+/* 12/17/26: the site name is not a heading any more. It was the only h1 on 919 of 920 pages, so every page told
+   a search engine it was about the same three words. It is .brand now (an h1 on the home page only, where the
+   name is the headline) and each page's own headline is its h1. A plain h1 is sized the way a plain h2 is, so a
+   headline that changed tag did not change size. .pageh1 is the headline of a page that had none. */
+.brand{{display:block;font-size:27px;font-weight:700;line-height:1;margin:0 0 5px;letter-spacing:-.025em}}
+.brand .dot{{color:var(--accent)}}
+h1{{font-size:1.5em;margin:.83em 0}}
+.pageh1{{font-size:27px;line-height:1.2;letter-spacing:-.02em;margin:0 0 12px}}
 .subline b{{color:var(--ink);font-weight:640}}
 /* Masthead: prose keeps its readable measure on the left, and the right column
    carries the standing facts, so the header spans the page instead of hugging
    the left edge while everything below it runs full width. */
 .masthead{{padding-bottom:14px;border-bottom:1px solid var(--line)}}
-.masthead h1{{margin:0 0 7px}}
-.masthead h1 a{{color:inherit;text-decoration:none}}
+.masthead .brand{{margin:0 0 7px}}
+.masthead .brand a{{color:inherit;text-decoration:none}}
 .tagline{{font-size:15px;color:var(--ink2);margin:0 0 9px;max-width:660px;line-height:1.55}}
 .mh-by{{font-size:12.5px;color:var(--ink2);margin:0}}
 .mh-by a{{color:var(--accent);text-decoration:none;font-weight:600}}
@@ -1335,7 +1641,7 @@ background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/sv
 .qmore{{padding:8px 14px;font-size:12px;font-weight:600;color:var(--accent);border-top:1px solid var(--line);background:rgba(41,82,204,.04)}}
 .qhint{{padding:8px 13px;font-size:11px;color:var(--ink2);border-top:1px solid var(--line);background:var(--bg)}}
 .guide{{max-width:720px}}
-.guide h2{{margin:0 0 10px;font-size:27px;letter-spacing:-.02em}}
+.guide h1,.guide h2{{margin:0 0 10px;font-size:27px;letter-spacing:-.02em}}
 .guide h3{{margin:26px 0 8px;font-size:17px;letter-spacing:-.01em}}
 .guide p,.guide li{{font-size:15px;line-height:1.62;color:var(--ink2)}}
 .guide b{{color:var(--ink)}}
@@ -1359,7 +1665,7 @@ font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
 .svcpage{{max-width:820px}}
 .svchead{{display:flex;gap:16px;align-items:flex-start;margin:0 0 16px}}
 .svcgrades{{display:flex;gap:5px;flex:0 0 auto;padding-top:4px}}
-.svchead h2{{margin:0;font-size:26px;letter-spacing:-.02em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
+.svchead h1,.svchead h2{{margin:0;font-size:26px;letter-spacing:-.02em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
 .svcdesc{{margin:5px 0 0;font-size:14.5px;color:var(--ink2);line-height:1.5}}
 .svcfacts{{margin:0 0 22px}}
 .svcfacts>div{{display:flex;flex-direction:column;gap:2px}}
@@ -1412,6 +1718,7 @@ section[hidden]{{display:none}}
 .pdate{{font-size:12.5px;color:var(--ink2);text-decoration:none;font-variant-numeric:tabular-nums}}
 .pdate:hover{{color:var(--accent)}}
 .tag{{font-size:11px;color:var(--ink2);border:1px solid var(--line);border-radius:999px;padding:1px 8px}}
+.tag.pinned{{color:#fff;background:var(--accent);border-color:var(--accent);font-weight:700}}
 .pfig{{margin:14px 0 0;padding:0}}
 .pfig img{{display:block;width:100%;max-width:420px;height:auto;border:1px solid var(--line);border-radius:10px}}
 .pfig figcaption{{margin-top:7px;font-size:12.5px;color:var(--ink2)}}
@@ -1438,6 +1745,7 @@ overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
 .apibar a:hover{{text-decoration:underline}}
 .apibar code{{font-size:12px;background:rgba(127,127,127,.13);padding:1px 6px;border-radius:4px;color:var(--ink2)}}
 .apipurpose{{display:block;font-size:13px;color:var(--ink2);margin-top:4px}}
+.apiours{{font-size:12.5px}}.apibar .apiours a{{font-weight:600}}
 .verdict{{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;border-radius:7px;padding:7px 11px;margin:0 0 9px;border:1px solid}}
 .verdict .vcall{{font-weight:700;font-size:14.5px}}
 .verdict .vdetail{{font-size:13px;color:var(--ink2);font-variant-numeric:tabular-nums}}
@@ -1463,6 +1771,10 @@ overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
 .railbox h4{{margin:0 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--ink2)}}
 .railrow{{display:flex;gap:9px;align-items:center;padding:5px 0;text-decoration:none;color:var(--ink);font-size:13px;border-top:1px solid var(--line)}}
 .railbox .railrow:first-of-type{{border-top:0}}
+.railrow .rn{{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.railrow .rd{{flex:none;color:var(--dim,#8a8f98);font-size:11px;font-variant-numeric:tabular-nums}}
+.railbox .railrow.railgold{{border:1.5px solid #c9a227;border-radius:9px;padding:6px 8px;margin:4px -8px;background:#fffbea}}
+.railbox .railrow.railgold + .railrow{{border-top:0}}
 .railrow:hover .rn{{color:var(--accent)}}
 .rgs{{flex:0 0 auto;display:flex;gap:4px}}
 .rg{{flex:0 0 auto;min-width:24px;height:20px;padding:0 4px;border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff}}
@@ -1496,7 +1808,7 @@ justify-content:center;font-size:9.5px;font-weight:700;color:#fff;opacity:.9}}
 .lbshare{{font-size:10.5px;color:var(--ink2);border:1px solid var(--line);border-radius:4px;padding:0 4px;margin-left:5px}}
 .dem{{font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}}
 .d-broad{{color:var(--good)}}.d-mixed{{color:var(--ink2)}}
-.d-thin{{color:var(--warn)}}.d-one-wallet{{color:var(--crit)}}
+.d-thin{{color:var(--warn)}}.d-one-wallet{{color:var(--crit)}}.d-seller-funded{{color:var(--crit)}}
 .post.sum{{padding-bottom:16px}}
 .post.sum .ptitle{{margin-bottom:5px}}
 .post.sum .ptitle a{{color:inherit;text-decoration:none}}
@@ -1569,6 +1881,93 @@ padding:10px 14px;margin:0 0 16px;background:var(--card)}}
 color:#fff;background:var(--accent);padding:2px 8px;border-radius:999px;white-space:nowrap}}
 .rcpttext{{flex:1;min-width:220px;font-size:13.5px;color:var(--ink2)}}
 .rcpttext b{{color:var(--ink)}}
+.sellbox{{border:2px solid var(--accent);border-radius:14px;padding:18px 20px 16px;margin:14px 0 18px;
+background:color-mix(in srgb,var(--accent) 7%,var(--card))}}
+.sellkicker{{display:inline-block;font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.06em;
+color:#fff;background:var(--accent);padding:3px 10px;border-radius:999px}}
+.sellh{{font-size:24px;line-height:1.2;font-weight:750;color:var(--ink);margin:10px 0 6px}}
+.sellsub{{font-size:14.5px;color:var(--ink2);margin:0 0 12px;max-width:62ch}}
+.sellsteps{{margin:0 0 14px;padding-left:22px;font-size:15px;color:var(--ink)}}
+.sellsteps li{{margin:0 0 8px}}
+.sellbox .wallet{{word-break:break-all;font-size:13px;background:var(--card);border:1px solid var(--line);
+border-radius:6px;padding:2px 6px}}
+.copybtn{{font:inherit;font-size:12px;font-weight:650;margin-left:4px;padding:2px 10px;border-radius:999px;
+border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer}}
+.citebox{{border:1px solid var(--accent);border-radius:12px;padding:14px 16px;margin:22px 0 6px;
+background:color-mix(in srgb,var(--accent) 5%,var(--card))}}
+.citeh{{font-size:16px;font-weight:700;color:var(--ink);margin:0 0 4px}}
+.citesub{{font-size:13.5px;color:var(--ink2);margin:0 0 8px;max-width:64ch}}
+.citerow{{margin:0 0 8px}}
+.checkline{{font-size:15px;color:var(--ink);margin:0 0 10px;max-width:64ch}}
+.goldtag{{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;
+color:#3d2f00;background:linear-gradient(180deg,#f6e19a,#d9b23c);border:1px solid #b8921f;border-radius:4px;
+padding:1px 7px;margin-right:7px;white-space:nowrap;vertical-align:1px}}
+.fulltag{{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;
+color:var(--ink);background:var(--card);border:1px solid #b8921f;border-radius:4px;padding:1px 7px;margin-right:7px;
+white-space:nowrap;vertical-align:1px}}
+.fulltag.fullh{{margin-left:8px;margin-right:0}}
+.plantbl{{margin:10px 0 12px}}
+.plantbl td:first-child{{font-weight:600}}
+.orderline{{margin:0 0 8px}}
+.orderline code{{word-break:break-all}}
+.goldbox{{border:1.5px solid #c9a227;border-radius:12px;padding:13px 16px;margin:0 0 16px;
+background:linear-gradient(135deg,rgba(212,167,44,.17),rgba(212,167,44,.04));box-shadow:0 0 0 3px rgba(212,167,44,.13)}}
+.goldhead{{font-size:15.5px;font-weight:650;color:var(--ink);margin:0 0 4px}}
+.goldsub{{font-size:13.5px;color:var(--ink2);margin:0;max-width:66ch}}
+.goldbox{{position:relative;overflow:hidden}}
+.goldbox::before{{content:"";position:absolute;left:0;right:0;top:0;height:3px;
+background:linear-gradient(90deg,#b8921f,#f6e19a 35%,#d9b23c 70%,#b8921f)}}
+.goldtop{{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:2px 0 9px}}
+.goldwhen{{font-size:12.5px;color:var(--ink2)}}
+.goldtitle{{font-size:19px;line-height:1.3;font-weight:750;letter-spacing:-.01em;margin:0 0 8px;max-width:40ch}}
+.goldtitle a{{color:var(--ink);text-decoration:none}}
+.goldtitle a:hover{{text-decoration:underline}}
+.goldlede{{font-size:15px;line-height:1.55;color:var(--ink);margin:0 0 12px;max-width:68ch}}
+.goldstats{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 13px}}
+@media(max-width:560px){{.goldstats{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
+.goldstat{{background:var(--card);border:1px solid rgba(201,162,39,.5);border-radius:8px;padding:8px 10px}}
+.goldstat b{{display:block;font-size:15px;line-height:1.25;color:var(--ink)}}
+.goldstat span{{display:block;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--ink2);margin-top:3px}}
+.goldfoot{{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:0}}
+.goldbtn{{display:inline-block;font-weight:700;font-size:13.5px;color:#3d2f00;text-decoration:none;white-space:nowrap;
+background:linear-gradient(180deg,#f6e19a,#d9b23c);border:1px solid #b8921f;border-radius:999px;padding:6px 15px}}
+.goldbtn:hover{{filter:brightness(1.05)}}
+.goldfoot .goldsub{{flex:1 1 260px}}
+.goldhost{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:var(--ink2)}}
+.goldgrid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin:0 0 6px}}
+.goldgrid .goldbox{{margin:0}}
+tr.goldrow td:first-child{{box-shadow:inset 3px 0 0 #c9a227}}
+.post.gold{{border-color:#c9a227;box-shadow:0 0 0 3px rgba(212,167,44,.15),0 1px 2px rgba(20,24,31,.03)}}
+.tag.warn{{color:#fff;background:#b3261e;border-color:#8c1d18;font-weight:700}}
+.tag.caution{{color:#5a3d00;background:#ffe9a8;border-color:#d9a400;font-weight:700}}
+.tag.gold{{color:#3d2f00;background:linear-gradient(180deg,#f6e19a,#d9b23c);border-color:#b8921f;font-weight:700}}
+.checkline.old{{color:var(--ink2)}}
+.badgerow img{{vertical-align:middle;margin-right:6px}}
+.citeline{{word-break:break-all;font-size:12.5px;background:var(--card);border:1px solid var(--line);
+border-radius:6px;padding:2px 6px}}
+.sellcta{{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;margin:0}}
+.sellbox.sellcallout{{padding:13px 18px 11px;margin:12px 0 12px}}
+.sellrow{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 22px}}
+.selltext{{flex:1 1 380px;min-width:0}}
+.sellcallout .sellh{{font-size:20px;margin:0 0 3px}}
+.sellcallout .sellh .sellkicker{{margin-right:10px;vertical-align:3px}}
+.sellcallout .selltext .sellsub{{margin:0}}
+.sellacts{{flex:0 0 auto}}
+.sellhow{{margin:9px 0 0;border-top:1px solid color-mix(in srgb,var(--accent) 22%,transparent);padding-top:8px}}
+.sellhow summary{{cursor:pointer;font-size:13.5px;font-weight:650;color:var(--accent)}}
+.sellhow[open] summary{{margin-bottom:10px}}
+.sellbtn.ghost{{background:transparent;color:var(--accent)!important;border:1.5px solid var(--accent)}}
+.x402promo.slim{{padding:11px 18px;gap:6px 22px;border-radius:12px;margin:0 0 5px;justify-content:flex-start}}
+.x402promo.slim .x402p-fig{{font-size:14px;color:rgba(255,255,255,.92)}}
+.x402promo.slim .x402p-fig b{{font-size:21px;font-weight:800;letter-spacing:-.01em;margin-right:6px;
+font-variant-numeric:tabular-nums;color:#fff}}
+.x402promo.slim .x402p-sub2{{margin:0}}
+.x402promo.slim .x402p-cta{{margin-left:auto;padding:6px 14px;border-radius:999px}}
+@media(max-width:640px){{.x402promo.slim{{padding:12px 14px}}.x402promo.slim .x402p-cta{{margin-left:0}}}}
+.sellbtn{{display:inline-block;background:var(--accent);color:#fff!important;font-weight:700;font-size:15px;
+padding:9px 18px;border-radius:10px;text-decoration:none!important;border-bottom:none!important}}
+.sellmore{{font-size:14px;font-weight:600}}
+@media (max-width:600px){{.sellh{{font-size:20px}}.sellbox{{padding:14px 14px 12px}}}}
 .rcptarrow{{font-weight:650;font-size:13.5px;color:var(--accent);white-space:nowrap}}
 .glpill{{display:inline-block;font-size:11px;font-weight:750;letter-spacing:.04em;padding:2px 9px;
 border-radius:999px;color:#fff;white-space:nowrap}}
@@ -1754,6 +2153,16 @@ ul.tight li{{font-size:13px;color:var(--ink2);margin:3px 0;line-height:1.45}}
 .lbrev .sub{{display:block;font-size:11px;color:var(--ink2);opacity:.8;font-weight:400}}
 .vcards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:0 0 20px}}
 .vcards .callout{{margin:0}}
+.aboutlead{{font-size:17px;line-height:1.55;color:var(--ink);max-width:860px;margin:0 0 9px}}
+.contactform label{{display:block;font-size:13.5px;font-weight:650;color:var(--ink);margin:13px 0 5px}}
+.contactform label span{{font-weight:400;color:var(--ink2)}}
+.contactform textarea,.contactform input{{display:block;width:100%;max-width:640px;padding:10px 13px;border:1px solid var(--line);
+border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:15px}}
+.contactform textarea:focus,.contactform input:focus{{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(41,82,204,.13)}}
+.contactform button{{margin-top:14px;border:0;cursor:pointer;font-family:inherit}}
+.contactform .hp{{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}}
+#contactout{{margin:11px 0 0;font-size:14.5px;font-weight:600;color:var(--ink);min-height:1.4em}}
+.goways{{margin:0 0 14px}}.goways .callout b{{font-size:16px}}.goways .callout p:last-child{{margin:10px 0 2px}}
 .confchip{{font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;padding:2px 7px;border-radius:20px;border:1px solid var(--line);color:var(--ink2);white-space:nowrap}}
 .conf-verified{{color:var(--good);border-color:var(--good)}}
 .conf-verified.conf-stale{{color:var(--ink2);border-color:var(--line);opacity:.8}}
@@ -1837,13 +2246,18 @@ NAV_ITEMS = [
     ("/delivery", "Delivery checks"),
     ("/receipts", "Receipts"),
     ("/ratings", "Ratings"),
+    ("/sellers", "x402 sellers"),
     ("/new-endpoints", "New endpoints"),
     ("/notes", "Field notes"),
     ("/guide", "How to pay"),
     ("/checklist", "Checklist"),
+    ("/submit", "Submit a service"),
     ("/grading", "How we grade"),
     ("/api", "API"),
     ("/about", "About"),
+    ("/pricing", "Pricing"),
+    ("/contact", "Contact"),
+    ("/privacy", "Privacy"),
 ]
 
 
@@ -1856,8 +2270,9 @@ NAV_GROUPS = [
     ("Feed", "/", None),
     ("Market", None, [("/x402", "x402 dashboard"), ("/leaderboard", "Top paid services"),
                       ("/organic", "Real demand"), ("/studies", "Studies")]),
-    ("Reviews", None, [("/categories", "Accuracy"), ("/delivery", "Delivery checks"),
-                       ("/receipts", "Receipts"), ("/ratings", "Ratings"), ("/notes", "Field notes")]),
+    ("Reviews", None, [("/sellers", "x402 sellers"), ("/categories", "Accuracy"), ("/delivery", "Delivery checks"),
+                       ("/receipts", "Receipts"), ("/ratings", "Ratings"), ("/notes", "Field notes"),
+                       ("/submit", "Submit a service")]),
     ("Preflight", "/preflight", None),
     ("Developers", None, [("/api", "API"), ("/new-endpoints", "New endpoints"),
                           ("/guide", "How to pay"), ("/checklist", "Checklist"),
@@ -1884,11 +2299,15 @@ def nav_html(active):
     return '<nav class="tabs">' + "".join(out) + "</nav>"
 
 
-MASTHEAD = f'''<header class="masthead">
-<h1><a href="/">What Agents Buy<span class="dot">.</span></a></h1>
+def masthead_html(active):
+    """The site name is the h1 on the home page, where it is the headline, and a plain element everywhere else."""
+    _t = "h1" if active == "/" else "p"
+    return f'''<header class="masthead">
+<{_t} class="brand"><a href="/">What Agents Buy<span class="dot">.</span></a></{_t}>
 <p class="tagline">Independent reviews of the <b>x402</b> APIs behind <b>agentic commerce</b>. I give an AI agent a real wallet, buy things with it, and publish every receipt.</p>
 <p class="mh-by">Written by <a href="{CONTACT}">{BYLINE_NAME}</a><span class="sep">·</span>nothing here is sponsored<span class="sep">·</span>new? <a href="/checklist">start here</a><span class="sep">·</span><a href="/grading">how we grade</a></p>
 </header>'''
+
 
 SEARCHBAR = ('<div class="searchbar">'
              '<input type="search" id="q" autocomplete="off" spellcheck="false" '
@@ -1898,7 +2317,11 @@ SEARCHBAR = ('<div class="searchbar">'
 
 FOOTER = (f'<footer><p>What Agents Buy &middot; by <a href="{CONTACT}">{AUTHOR}</a> &middot; independent, '
           f'no service pays to appear here &middot; every figure carries its source and as-of date &middot; '
-          f'feedback and corrections on <a href="{CONTACT}">LinkedIn</a></p></footer>')
+          f'feedback and corrections on <a href="{CONTACT}">LinkedIn</a> &middot; '
+          f'<a href="/sellers">every x402 seller I have checked</a> &middot; '
+          f'sell on x402? <a href="/submit">ask for a paid check</a> &middot; '
+          f'<a href="/pricing">pricing</a> &middot; <a href="/contact">contact</a> &middot; '
+          f'<a href="/privacy">privacy</a></p></footer>')
 
 PAGE_JS = """<script>
 document.querySelectorAll('details.detail').forEach(d=>{
@@ -2057,8 +2480,32 @@ EGG_JS = r"""<script>
 </script>"""
 
 
-def site_page(active, title, desc, body, ld="", og=None, bare=False):
-    """Full chrome plus one section. `active` is both the canonical path and the nav state."""
+def _one_h1(where, body, h1):
+    """Every page has exactly one h1 and it is that page's own headline (12/17/26). Checked here, at build time,
+    so a page with none or two stops the build instead of shipping. A body still holding a late slot is checked
+    by tests.py on the built page."""
+    n = body.count("<h1") + (1 if h1 else 0)
+    if n == 0 and "[[late:" in body:
+        return                      # the headline is inside a slot; tests.py counts it on the built page
+    if n != 1:
+        raise SystemExit(f"BUILD FAILED: {where} would have {n} h1 headings; a page needs exactly one, its own headline")
+
+
+def _meta_tag(where, desc, meta):
+    """The short description a search result shows. `meta` is the hand-written one; without it the long
+    description is cut to whole sentences. Either way it is META_MAX characters or fewer."""
+    m = meta_fit(meta or desc)
+    if meta and "[[late:" not in meta and m != re.sub(r"\s+", " ", meta).strip():
+        print(f"  note: the meta description for {where} was over {META_MAX} characters and was cut to fit")
+    return f'<meta name="description" content="{html.escape(m)}">\n'
+
+
+def site_page(active, title, desc, body, ld="", og=None, bare=False, h1=None, meta=None, robots=None):
+    """Full chrome plus one section. `active` is both the canonical path and the nav state. `h1` is the headline
+    for a page whose body does not carry its own; `meta` is the short description for search results (`desc`
+    stays the long one, for link previews and structured data)."""
+    if active != "/":
+        _one_h1(active, body, h1)
     if not ld:
         # Every top-level page describes itself, so no URL is a blank to a crawler.
         _label = dict(NAV_ITEMS).get(active, "What Agents Buy")
@@ -2074,7 +2521,8 @@ def site_page(active, title, desc, body, ld="", og=None, bare=False):
     return (
         '<meta charset="utf-8">\n'
         f'<title>{html.escape(title)}</title>\n'
-        f'<meta name="description" content="{html.escape(desc)}">\n'
+        + _meta_tag(active, desc, meta)
+        + (f'<meta name="robots" content="{robots}">\n' if robots else "") +
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         f'<link rel="canonical" href="{SITE}{active}">\n'
         f'<meta property="og:title" content="{html.escape(title)}">\n'
@@ -2082,6 +2530,11 @@ def site_page(active, title, desc, body, ld="", og=None, bare=False):
         f'<meta property="og:type" content="{"website" if active == "/" else "article"}">\n'
         f'<meta property="og:url" content="{SITE}{active}">\n'
         f'<meta property="og:image" content="{SITE}{og or "/og.png"}">\n'
+        # Size, type and alt, the way the card on ski.neilkpatel.com (which X renders large) declares them.
+        # 12/17/26: X showed this site's link as a small card with no picture, with the same card tags.
+        '<meta property="og:image:type" content="image/png">\n'
+        '<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">\n'
+        '<meta property="og:image:alt" content="What Agents Buy: independent reviews of the x402 APIs agents pay for">\n'
         '<meta name="twitter:card" content="summary_large_image">\n'
         f'<meta name="twitter:image" content="{SITE}{og or "/og.png"}">\n'
         + ldtag +
@@ -2096,15 +2549,20 @@ def site_page(active, title, desc, body, ld="", og=None, bare=False):
         f'<link rel="alternate" type="text/plain" title="Whole site as text" href="{SITE}/llms-full.txt">\n'
         f'<style>{CSS}</style>\n'
         '<div class="wrap">\n'
-        + MASTHEAD + "\n"
+        + masthead_html(active) + "\n"
+        + ((_SELLER_CALLOUT + "\n") if active == "/" else "")
         + ((_x402_promo + "\n") if active == "/" else "")
         # `bare` pages own their numbers. Stacking the sitewide strip, the grade
         # ticker and the generic hero on top of the x402 dashboard pushed the
         # actual content below the fold and put $110,855 (Base AND Solana)
         # directly above $35,123 (Base), which reads as a bug even though both
         # are correctly labelled.
-        + ("" if bare else _ticker + "\n" + _hero + "\n" + _why_totals + "\n")
+        # 12/17/26: the ticker, the stats box and the "why this differs" line are the HOME page's. On every
+        # other page they pushed the page's own headline halfway down the screen (Neil, looking at /about:
+        # "top looks a little ugly and crowded").
+        + ("" if (bare or active != "/") else _ticker + "\n" + _hero + "\n" + _why_totals + "\n")
         + nav_html(active) + "\n" + ("" if bare else SEARCHBAR + "\n")
+        + (f'<h1 class="pageh1">{html.escape(h1)}</h1>\n' if h1 else "")
         + body + "\n"
         + FOOTER + "\n</div>\n" + PAGE_JS + SEARCH_JS + EGG_JS)
 
@@ -2131,6 +2589,54 @@ _receipts_callout = (
     f'live payment-safety checks.</span><span class="rcptarrow">See Preflight &rarr;</span></a>'
 ) if _rc_n else ""
 
+# --- "What do AI agents buy?" (12/17/26) --------------------------------------------------------------------------
+# The site's name is a question people type, and no page answered it in one place. This is the short answer, read
+# from the same data as /leaderboard: where the last full day's dollars landed, with each seller's own words for
+# what it sells. It also says what a payment on a chain cannot show. Generated, so it never outlives its day.
+_POST_IDS = {_p["id"] for _p in FEED}
+
+
+def wab_answer(heading):
+    if not LB or not LB["windows"]["1d"]["rows"]:
+        return ""
+    w = LB["windows"]["1d"]
+    rows = w["rows"][:5]
+    share = 100 * sum(r["usdc"] for r in rows) / (w["total_usdc"] or 1)
+    one = sum(1 for r in rows if r.get("demand") == "one wallet")
+    items = []
+    for r in rows:
+        d = (SERVICES.get(r.get("host"), {}) or {}).get("desc") or ""
+        d = re.split(r"\s*#{1,6}\s|\n\n", d)[0].strip().rstrip(".")
+        if len(d) > 120:
+            d = d[:117].rsplit(" ", 1)[0].rstrip(" ,;:") + "\u2026"
+        items.append(
+            f'<li>{svc_name(r.get("host"), r["service"])}: <b>${r["usdc"]:,.0f}</b> from {r["payers"]:,} '
+            f'wallet{"s" if r["payers"] != 1 else ""}.'
+            + (f' In its own words it sells: &ldquo;{html.escape(d)}&rdquo;' if d else "") + '</li>')
+    caveat = ("" if not one else
+              f' For {["", "one", "two", "three", "four", "all"][one]} of these five, a single wallet supplied nine '
+              'tenths or more of the dollars, so read this as where the money goes, not as proof that anyone '
+              'wanted the product.')
+    more = [(i, t) for i, t in (("the-market-is-not-price-feeds", "what the whole market sells, by category"),
+                                ("what-actually-sells", "what a typical seller earns"),
+                                ("most-of-what-agents-pay-for-is-free", "how much of it is free elsewhere"))
+            if i in _POST_IDS]
+    return (
+        f'<section class="post" id="what-agents-buy"><h2 class="ptitle">{heading}</h2>'
+        f'<p class="lede"><b>Going by where the money lands:</b> on {LB["last_day"]}, the last full day I have, '
+        f'${w["total_usdc"]:,.0f} in USDC reached the x402 sellers I track, in {w["total_settlements"]:,} '
+        f'payments. {share:.0f}% of it went to five sellers. The list changes daily, so I let the chain write it.</p>'
+        f'<ol class="blist">{"".join(items)}</ol>'
+        '<p>That is money arriving at the address each seller asks to be paid at, on Base and Solana. A payment '
+        f'on a chain does not say whether an agent or a person sent it.{caveat}</p>'
+        '<p class="src">Longer answers: '
+        + "".join(f'<a href="/p/{i}">{t}</a> &middot; ' for i, t in more)
+        + '<a href="/leaderboard">the full x402 leaderboard</a> &middot; '
+          '<a href="/sellers">every x402 seller I have checked</a>. '
+          f'Data as of {LB["last_day"]} (full UTC day) &middot; USDC received at tracked seller wallets, read '
+          'from Base and Solana.</p></section>')
+
+
 FEED_BODY = f'''<div class="cols"><section id="feed">
 {_receipts_callout}
 <div class="feedtabs" role="tablist" aria-label="Filter posts">
@@ -2141,7 +2647,8 @@ FEED_BODY = f'''<div class="cols"><section id="feed">
 <div class="viewsel"><span class="vlabel">View</span><button class="chip" data-v="cards" aria-pressed="true">Cards</button><button class="chip" data-v="compact" aria-pressed="false">Compact</button></div>
 <div id="cards">{posts_html}</div>
 <div id="compact" hidden>{compact_html}</div>
-<div class="ask"><p><b>Seeing something in this market?</b> Data, corrections and disagreements all welcome. Message <a href="{CONTACT}">{AUTHOR}</a> on LinkedIn, or follow along by <a href="/feed.xml">RSS</a>.</p></div>
+{wab_answer("What do AI agents buy?")}
+<div class="ask"><p><b>Seeing something in this market?</b> Data, corrections and disagreements all welcome. Message <a href="{CONTACT}">{AUTHOR}</a> on LinkedIn, or follow along by <a href="/feed.xml">RSS</a>. Sell on x402? <a href="/submit">Get checked for $1</a>.</p></div>
 </section>
 <aside class="rail">
 <div class="railbox"><h4>The ledger</h4>{rail_ledger}</div>
@@ -2174,7 +2681,10 @@ page = site_page("/", "What Agents Buy | x402 API reviews for agentic commerce",
                  "Independent reviews of the x402 APIs behind agentic commerce and agentic payments. I pay x402 "
                  "endpoints with a real wallet and publish what was quoted, what was charged and whether the goods "
                  "arrived, alongside daily USDC stablecoin settlement on Base swept straight from chain logs. Free "
-                 "MCP server and JSON API so an agent can check a service before it pays.", FEED_BODY, ld=_jsonld)
+                 "MCP server and JSON API so an agent can check a service before it pays.", FEED_BODY, ld=_jsonld,
+                 meta=late(lambda: html.escape(meta_fit(
+                     "I pay x402 APIs with a real wallet and publish what was quoted, what was charged and whether "
+                     f"the goods arrived. {len(_GREENLIGHT):,} sellers rated, nothing sponsored."))))
 
 # Every off-site link opens in its own tab. A reader checking a transaction on a
 # block explorer should not lose the post they were reading. Internal anchors
@@ -2194,10 +2704,29 @@ def finish(s):
 PUB = os.path.join(HERE, "public")
 
 
+def _doc(rel, content):
+    """Every HTML page starts with a doctype and names its language (12/17/26: neither was there, on any page)."""
+    if rel.endswith(".html") and not content.lstrip()[:9].lower().startswith("<!doctype"):
+        return '<!doctype html>\n<html lang="en">\n' + content
+    return content
+
+
 def write(rel, content):
+    if "[[late:" in content and not _LATE_DONE[0]:
+        _LATE_HELD.append((rel, content))       # written by flush_late(), once its slots can be filled
+        return
     path = os.path.join(PUB, rel)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    open(path, "w").write(finish(content))
+    open(path, "w").write(finish(_doc(rel, content)))
+
+
+def flush_late():
+    """Fill every late slot and write the pages that were waiting on one. Called once, after the seller pages."""
+    _LATE_DONE[0] = True
+    held, _LATE_HELD[:] = list(_LATE_HELD), []
+    for rel, content in held:
+        write(rel, _fill_late(content))
+    return len(held)
 
 
 def crumbs(*pairs):
@@ -2207,20 +2736,27 @@ def crumbs(*pairs):
                             for i, (n, u) in enumerate(pairs, 1)]}, separators=(",", ":"))
 
 
-def shell(title, desc, canonical, body, ld="", og=None):
-    """One skeleton, so every URL carries its own title, description and canonical."""
+def shell(title, desc, canonical, body, ld="", og=None, meta=None, og_title=None):
+    """One skeleton, so every URL carries its own title, description and canonical. `meta` is the short
+    description for search results and `og_title` the headline for link previews, when they differ."""
+    _one_h1(canonical, body, None)
     return (
+        '<meta charset="utf-8">\n'
         f'<title>{html.escape(title)}</title>\n'
         + (f'<script type="application/ld+json">{ld}</script>\n' if ld else "")
-        + ''
-        f'<meta name="description" content="{html.escape(desc)}">\n'
+        + _meta_tag(canonical, desc, meta) +
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         f'<link rel="canonical" href="{SITE}{canonical}">\n'
         '<meta property="og:type" content="article">\n'
-        f'<meta property="og:title" content="{html.escape(title)}">\n'
+        f'<meta property="og:title" content="{html.escape(og_title or title)}">\n'
         f'<meta property="og:description" content="{html.escape(desc)}">\n'
         f'<meta property="og:url" content="{SITE}{canonical}">\n'
         f'<meta property="og:image" content="{SITE}{og or "/og.png"}">\n'
+        # Size, type and alt, the way the card on ski.neilkpatel.com (which X renders large) declares them.
+        # 12/17/26: X showed this site's link as a small card with no picture, with the same card tags.
+        '<meta property="og:image:type" content="image/png">\n'
+        '<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">\n'
+        '<meta property="og:image:alt" content="What Agents Buy: independent reviews of the x402 APIs agents pay for">\n'
         '<meta name="twitter:card" content="summary_large_image">\n'
         f'<meta name="twitter:image" content="{SITE}{og or "/og.png"}">\n'
         '<link rel="icon" type="image/svg+xml" href="/favicon.svg">\n'
@@ -2232,7 +2768,7 @@ def shell(title, desc, canonical, body, ld="", og=None):
         f'<link rel="alternate" type="application/rss+xml" title="What Agents Buy RSS" href="{SITE}/feed.xml">\n'
         f'<style>{CSS}</style>\n'
         '<div class="wrap">\n<header>\n'
-        '<h1><a href="/" style="color:inherit;text-decoration:none">What Agents Buy<span class="dot">.</span></a></h1>\n'
+        '<p class="brand"><a href="/" style="color:inherit;text-decoration:none">What Agents Buy<span class="dot">.</span></a></p>\n'
         '<p class="subline">Independent measurement of the <b>x402</b> agent economy: what agents pay for, '
         'what it costs, and whether it works. <a href="/guide">How this works</a>.</p>\n'
         f'<p class="byline">By <a href="{CONTACT}">{AUTHOR}</a> &middot; feedback on <a href="{CONTACT}">LinkedIn</a> &middot; <a href="/feed.xml">RSS</a> &middot; <a href="/">All posts</a></p>\n'
@@ -2240,7 +2776,9 @@ def shell(title, desc, canonical, body, ld="", og=None):
         + SEARCHBAR + "\n"
         f'{body}\n'
         f'<footer><p>What Agents Buy &middot; by <a href="{CONTACT}">{AUTHOR}</a> &middot; independent, no service pays to appear here &middot; every figure carries '
-        f'its source and as-of date &middot; feedback and corrections on <a href="{CONTACT}">LinkedIn</a></p></footer>\n'
+        f'its source and as-of date &middot; feedback and corrections on <a href="{CONTACT}">LinkedIn</a> &middot; '
+        '<a href="/sellers">every x402 seller I have checked</a> &middot; <a href="/pricing">pricing</a> &middot; '
+        '<a href="/contact">contact</a> &middot; <a href="/privacy">privacy</a></p></footer>\n'
         '</div>' + SEARCH_JS + EGG_JS
     )
 
@@ -2269,7 +2807,15 @@ open(os.path.join(PUB, "feed.xml"), "w").write(rss())
 # numbers come from api/dashboard.js at request time, not from this build.
 _x402_tpl = os.path.join(HERE, "templates_x402.html")
 if os.path.exists(_x402_tpl):
-    write("x402/index.html", open(_x402_tpl).read())
+    _x402_doc = open(_x402_tpl).read()
+    # 12/17/26: the template's description ran 202 characters. The page keeps every word it shows; only the tag
+    # a search result reads is swapped for the shorter sentence the template already uses for link previews.
+    _xd = re.search(r'<meta name="description" content="([^"]*)">', _x402_doc)
+    _xo = re.search(r'<meta property="og:description" content="([^"]*)">', _x402_doc)
+    if _xd and _xo and len(html.unescape(_xd.group(1))) > META_MAX:
+        _x402_doc = _x402_doc.replace(
+            _xd.group(0), f'<meta name="description" content="{html.escape(meta_fit(html.unescape(_xo.group(1))))}">')
+    write("x402/index.html", _x402_doc)
 else:
     print("  WARNING: templates_x402.html missing, /x402 not built")
 
@@ -2287,18 +2833,23 @@ if os.path.exists(_snap_p):
         print(f"  og-x402 card NOT regenerated: {type(_e).__name__}: {_e}")
 
 
+# 12/17/26: "x402 leaderboard" is what people type, and the page was titled "Top paid services" with no headline.
 write("leaderboard/index.html", site_page(
-    "/leaderboard", "Top paid services: x402 revenue and settlement rankings | What Agents Buy",
+    "/leaderboard", "x402 leaderboard: the sellers agents pay the most | What Agents Buy",
     "Which x402 services actually receive the most USDC, ranked by settlement swept daily straight from "
     "Base chain logs. Not registry counters, and not a quality ranking: it measures money received, which is "
     "turnover, not evidence anyone wanted the product. Read it beside the Organic Demand Score and buyer counts.",
-    leaderboard_html))
+    leaderboard_html, h1="The x402 leaderboard: who actually gets paid",
+    meta="The x402 leaderboard: the 40 sellers that took in the most USDC in the last 24 hours, read off the "
+         "chain every day. It ranks money, not quality."))
 write("organic/index.html", site_page(
-    "/organic", "The wash-adjusted x402 leaderboard: real demand, not volume | What Agents Buy",
+    "/organic", "x402 real demand vs wash trading: the wash-adjusted leaderboard | What Agents Buy",
     "Every x402 leaderboard ranks by raw settled volume, the one number a wash trader inflates. This ranks "
     "the same services by Organic Demand Score, the shape of the money rather than its size, and names the "
     "services that are big by volume but thin by real demand.",
-    organic_html))
+    organic_html, h1="The wash-adjusted x402 leaderboard: real demand, not volume",
+    meta="The x402 leaderboard with the wash taken out: sellers ranked by how many different wallets pay them, "
+         "not by a volume one wallet can fake."))
 
 # ---------------------------------------------------------------------------
 # /glossary : every term this site uses, defined once. Best practice for an
@@ -2345,9 +2896,11 @@ GLOSSARY_BODY = (
           "dollars fell across them, up to 40), <b>repeat</b> (share of buyers who came back, up to 20). "
           "Revenue is excluded on purpose. A high score is a flag cleared, not a clean bill of health: one "
           "large genuine customer looks identical to a wallet paying itself.")
-    + _gt("Demand shape (broad / thin / one wallet)", "<b>broad</b> = 20+ buyers, none above 35% of the "
+    + _gt("Demand shape (broad / thin / one wallet / seller-funded)", "<b>broad</b> = 20+ buyers, none above 35% of the "
           "dollars; <b>one wallet</b> = a single wallet holds 90%+; <b>thin</b> = five buyers or fewer. These "
-          "count WALLETS, not people: one wallet may be a customer, a fleet, or a seller paying itself.")
+          "count WALLETS, not people: one wallet may be a customer, a fleet, or a seller paying itself. "
+          "<b>seller-funded</b> = on a measured day, half or more of the dollars came from wallets the seller "
+          "had sent USDC to before they first paid it, read in block order; the Organic Demand Score is then 0.")
     + _gt("Unique / repeat payers", "How many distinct wallets paid a seller, and how many came back. A buyer "
           "who returns is stronger evidence of real demand than one who paid once.")
     + '</dl><h2 class="rsec">Payment and settlement</h2><dl class="glist">'
@@ -2372,20 +2925,52 @@ write("glossary/index.html", site_page(
     "/glossary", "Glossary: every x402 grade, score and verdict defined | What Agents Buy",
     "Every term this site uses, defined once: Organic Demand Score, demand shape, the CLEAR / "
     "HOLD / ABORT preflight verdict, delivery vs accuracy grades, settlement, payTo, and more.",
-    GLOSSARY_BODY))
+    GLOSSARY_BODY, h1="Glossary: every grade, light, score and verdict, defined once",
+    meta="Every term on this site defined once, in plain words: the letter grades, the green, yellow and red "
+         "lights, Organic Demand Score, payTo and the rest."))
 
 write("ratings/index.html", site_page(
-    "/ratings", "Every endpoint rating, best to worst | What Agents Buy",
+    "/ratings", "x402 API ratings and seller reviews, best to worst | What Agents Buy",
     "Every x402 endpoint bought from and graded here, sorted best to worst, with what was quoted, what was "
     "actually charged, and whether the goods arrived. Nothing is graded that was not paid for.",
-    ledger_html))
+    ledger_html, h1="x402 API ratings: every seller I bought from, best to worst",
+    meta="x402 API ratings: every seller I bought from and graded, best to worst, with what was quoted, what "
+         "was charged and whether the goods arrived."))
 write("new-endpoints/index.html", site_page(
     "/new-endpoints", "New x402 endpoints, newest first | What Agents Buy",
     "Every paid endpoint that has appeared in the public x402 registry since we started watching, newest "
     "first, with the seller's own description and its 30-day paid-call count.",
-    NEWEST_BODY))
+    NEWEST_BODY, h1="New x402 endpoints, newest first",
+    meta="Every paid endpoint that has shown up in the public x402 registry since I started watching, newest "
+         "first, in the seller's own words."))
 
 # --- a real URL for every payment and every field note ----------------------
+def _first_sentence(t):
+    """The first sentence of a headline. A full stop inside a number ($0.01) or a hostname does not end one."""
+    m = re.match(r"(.+?[.!?])(?=\s+[A-Z0-9\"'$]|$)", (t or "").strip(), re.S)
+    return (m.group(1) if m else (t or "")).strip()
+
+
+def seo_title(po):
+    """The title a search result shows for a post (12/17/26). The headline stays on the page as its h1 and in
+    link previews; it ran to 130 characters, and one to 302, which a result cuts mid-sentence. A graded check of
+    a named seller is titled the way people search for one: the seller, "x402 API review", the letter and what
+    the letter is for, all read from the post's own fields. Anything else gets its headline, or the first
+    sentence of it when the headline runs long."""
+    head = po.get("title") or po.get("text", "")[:70]
+    host = (po.get("api") or {}).get("name") or ""
+    grade = po.get("grade") if (po.get("grade") or "").upper() != "UNGRADED" else None
+    if is_host(host) and grade:
+        scope = f' on {po["graded"]}' if po.get("graded") else ""
+        return f"{host} x402 API review: grade {grade}{scope}"
+    short = head if len(head) <= 70 else _first_sentence(head)
+    if short != head:
+        short = short.rstrip(".")
+    if is_host(host) and host.lower() not in short.lower():
+        short = f"{short} | {host} on x402"
+    return short
+
+
 urls = ["/"]
 for po in FEED:
     # Receipts stay collapsed. Opening them by default meant the second thing a
@@ -2441,18 +3026,22 @@ for po in FEED:
     if _rel or is_host(_svc):
         _items = ""
         if is_host(_svc):
-            _items += f'<li><a href="/s/{html.escape(_svc)}">Everything graded on {html.escape(_svc)}</a></li>'
+            # 12/17/26: only when the page exists. This link was written for every named seller, page or not.
+            _items += svc_page(_svc, f"Is {html.escape(_svc)} safe to pay? Its own page: every check, grade and receipt",
+                               "<li>", "</li>")
         _items += "".join(f'<li><a href="/p/{html.escape(r["id"])}">{html.escape(r.get("title",""))}</a></li>'
                           for r in _rel)
         _items += "".join(f'<li><a href="/notes/{html.escape(n["id"])}">Field note: {html.escape(n["trap"])}</a></li>'
                           for n in _relnotes)
         _rel_html = (f'<nav class="related" aria-label="Related"><h3>Related</h3><ul>{_items}</ul>'
-                     f'<p><a href="/ratings">All ratings</a> &middot; <a href="/leaderboard">Top paid services</a> '
+                     f'<p><a href="/sellers">Every x402 seller I have checked</a> &middot; <a href="/ratings">All ratings</a> '
+                     f'&middot; <a href="/leaderboard">The x402 leaderboard</a> '
                      f'&middot; <a href="/notes">All field notes</a> &middot; <a href="/about">About this site</a></p></nav>')
     body = body + _rel_html
     _bc = crumbs(("Home", "/"), ("Ratings", "/ratings"), (po.get("title", "")[:60], f'/p/{po["id"]}'))
     _ldall = json.dumps([json.loads(json.dumps(_ld)), json.loads(_bc)], separators=(",", ":"))
-    write(f"p/{po['id']}/index.html", shell(f"{title} | What Agents Buy", desc, f"/p/{po['id']}", body, ld=_ldall))
+    write(f"p/{po['id']}/index.html", shell(f"{seo_title(po)} | What Agents Buy", desc, f"/p/{po['id']}", body,
+                                             ld=_ldall, meta=meta_fit(desc), og_title=f"{title} | What Agents Buy"))
     urls.append(f"/p/{po['id']}")
 
 # --- /guide: how paying an endpoint actually works ---------------------------
@@ -2460,7 +3049,7 @@ for po in FEED:
 # claim in it is something we established by probing or paying, not by reading docs.
 GUIDE = '''
 <article class="guide">
-<h2>How to pay an x402 endpoint</h2>
+<h1>How to pay an x402 endpoint</h1>
 <p class="glede">Everything below was learned by doing it, mostly by getting it wrong first.
 If you are trying to make an agent pay for an API and something is not behaving, start here.</p>
 
@@ -2532,7 +3121,8 @@ earning services never registered anywhere.</p>
 payTo address each service advertises in its own challenge. Registry call counters are not used: one
 registry credited a service with 4,201 calls over thirty days while the chain showed 131,803
 settlements in a single day. Grades come from buying the thing with a real wallet and checking what
-came back. Nobody pays to appear here and no grade is for sale.</p>
+came back. No grade is for sale. A seller can pay $1 to be checked sooner, and the result is published
+whatever it is.</p>
 
 <p class="gclose"><a href="/">See the ratings and the daily settlement tape</a>, or read the
 <a href="/notes">field notes</a> for the full list of traps.</p>
@@ -2541,7 +3131,7 @@ came back. Nobody pays to appear here and no grade is for sale.</p>
 
 NOTE_TPL = (
     '<article class="fnote" style="max-width:760px">\n'
-    '<h2 style="margin:0 0 9px;font-size:23px;letter-spacing:-.015em">{trap}</h2>\n'
+    '<h1 style="margin:0 0 9px;font-size:23px;letter-spacing:-.015em">{trap}</h1>\n'
     '<p class="fbite">{bite}</p>\n'
     '<p class="fdo"><b>What to do:</b> {do}</p>\n'
     '<p class="fev">{ev}</p>\n'
@@ -2573,14 +3163,16 @@ for n in NOTES:
         separators=(",", ":"))
     write(f"notes/{n['id']}/index.html",
           shell(f"{n['trap']} | What Agents Buy field notes", n["bite"][:180], f"/notes/{n['id']}",
-                body, ld=_note_ld))
+                body, ld=_note_ld, meta=meta_fit(n["bite"])))
     urls.append(f"/notes/{n['id']}")
 
 write("notes/index.html", site_page(
     "/notes", f"Field notes: {len(NOTES)} traps in paying APIs as software | What Agents Buy",
     "Per-asset decimals, payment challenges hiding in three places, model labels that are not the model, "
     "ticker ambiguity, quote windows and phantom paywalls. Every one learned by getting it wrong first.",
-    NOTES_BODY))
+    NOTES_BODY, h1=f"Field notes: {len(NOTES)} traps in paying APIs as software",
+    meta=f"{len(NOTES)} ways paying an API as software goes wrong, from token decimals to paywalls that guard "
+         "nothing. I learned each one by getting it wrong first."))
 urls.append("/notes")
 urls.extend(["/leaderboard", "/organic", "/glossary", "/ratings", "/new-endpoints"])
 # /x402 is written from a template rather than through site_page(), so it never
@@ -2599,6 +3191,7 @@ urls.append("/x402")
 _study_posts = [p for p in FEED if p.get("kind") == "study"]
 _studies_cards = "".join(post_summary(p) for p in _study_posts)
 STUDIES_BODY = (
+    wab_answer("The short answer, from the last full day of payments") +
     f'<p class="note"><b>{len(_study_posts)} studies.</b> A rating grades one service. A study is what a '
     'whole category, or the chain itself, turned out to be doing once we paid to find out. Every one is '
     'measured: swept from Base and Solana, or paid for with a real wallet and checked against what was '
@@ -2607,96 +3200,34 @@ STUDIES_BODY = (
     '<p class="note dim" style="margin-top:18px"><a href="/">The full feed</a> &middot; '
     '<a href="/ratings">Every rating</a> &middot; <a href="/leaderboard">Top paid services</a> '
     '&middot; <a href="/delivery">Delivery checks</a> &middot; <a href="/notes">Field notes</a></p>')
+# 12/17/26: the studies are this site's answer to its own name, so the page says the question out loud.
 write("studies/index.html", site_page(
     "/studies",
-    f"Studies: {len(_study_posts)} measured findings on the agentic-commerce market | What Agents Buy",
+    f"What do AI agents buy? {len(_study_posts)} studies of x402 spending | What Agents Buy",
     "What paying the x402 market with a real wallet actually revealed: how much settles off the chain "
     "everyone reads, whether endpoints deliver what they promise, the economy of manufactured demand, and "
     "an address-poisoning campaign found on-chain. Each finding is measured, not guessed.",
-    STUDIES_BODY))
+    STUDIES_BODY, h1=f"What do AI agents buy? {len(_study_posts)} studies of the x402 market",
+    meta=f"What do AI agents buy? {len(_study_posts)} studies of the x402 market, each one measured by paying "
+         "sellers with a real wallet or by reading payments off the chain."))
 urls.append("/studies")
 
 write("guide/index.html", site_page(
     "/guide", "How to pay an x402 endpoint | What Agents Buy",
     "A practical guide to paying APIs as software: how the x402 handshake works, where the payment "
     "challenge hides, the traps that make working endpoints look broken, and which clients and registries "
-    "actually exist. Written from real payments, not from docs.", GUIDE))
+    "actually exist. Written from real payments, not from docs.", GUIDE,
+    meta="How to pay an x402 endpoint: the handshake, where the payment challenge hides, and the traps that "
+         "make a working API look broken. From real payments."))
 urls.append("/guide")
 
-# --- /about ------------------------------------------------------------------
-# Review content is weighted by who wrote it and how. Until now there was no page
-# saying who grades these services, what the method is, or what the conflicts are.
-ABOUT = f'''<article class="guide">
-<h2>Who writes this, and how the grades are made</h2>
-<p class="glede">What Agents Buy is written by <a href="{CONTACT}">{AUTHOR}</a>, who works on agentic payments and x402
-(<a href="{AUTHOR_URL}">neilkpatel.com</a>, <a href="{CONTACT}">LinkedIn</a>). I give an AI agent a real wallet,
-let it buy from the APIs other agents are paying for, and publish the receipt: what was quoted, what was actually
-charged, and whether the goods arrived. Feedback, corrections and disputes are welcome on
-<a href="{CONTACT}">LinkedIn</a>. The rubric behind every grade is at <a href="/grading">how we grade</a>.</p>
-
-<h3>The method</h3>
-<ol class="gsteps">
-<li><b>Measure the money first.</b> Every day I sweep USDC Transfer logs straight from Base JSON-RPC into the
-payTo address each service advertises in its own x402 challenge. Registry call-counters are never used: one
-registry credited a service with 4,201 calls over thirty days while the chain showed 131,803 settlements in a
-single day.</li>
-<li><b>Then buy something.</b> Grades come from paying a service with a real wallet, or from calling it where it
-is free. Nothing is graded that was not called. The wallet is
-<code>0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A</code>, run through <a href="https://agentcash.dev" rel="noopener">AgentCash</a>, and every payment is checkable on Basescan.</li>
-<li><b>Grade a behaviour, not a vendor.</b> One service can hold an A for price honesty and a C for accuracy at
-the same time, and several do. A grade always says what it is a grade of.</li>
-<li><b>Publish the request.</b> Every entry shows the exact call that produced it, so you can disagree with the
-input as well as the conclusion.</li>
-</ol>
-
-<h3>What the grades mean</h3>
-<p>A means it did what it said. F means it took money and did not deliver. In between, the letter is attached to
-one named behaviour, and the card says which. Verdicts are <b>Honest</b>, <b>Overcharged</b>, <b>Partial</b> or
-<b>No goods</b>. A grade here is not a safety rating and not an endorsement: a well-run service can still be a
-bad idea to send money to.</p>
-
-<h3>Conflicts and money</h3>
-<p>No service pays to appear here, to be graded, or to be graded again. Nothing on this site is sponsored,
-affiliated or paid placement. I hold no position in any service listed. The only money moving is mine, going
-out, to buy the things being reviewed. Payments are made through AgentCash, which is named in the entries
-because it is the tool doing the paying, not because anyone is paying me.</p>
-
-<h3>Corrections</h3>
-<p>I get things wrong and I publish the corrections in place rather than deleting the post. A $10 billion price
-quote turned out to be my own decimals bug. A published F was withdrawn within the hour when the on-chain tape
-showed the claim was not supported. If you can show a number here is wrong, I would rather hear it than not:
-<a href="{CONTACT}">message me on LinkedIn</a>.</p>
-
-<h3>Using this data</h3>
-<p>Quote it with attribution and the as-of date. Everything is also machine-readable:
-<a href="/api/ratings.json">ratings.json</a>, <a href="/api/leaderboard.json">leaderboard.json</a>,
-<a href="/api/field-notes.json">field-notes.json</a>, and the whole site as one document at
-<a href="/llms-full.txt">llms-full.txt</a>.</p>
-
-<p class="gclose"><a href="/ratings">Every rating</a> &middot; <a href="/guide">How to pay an x402 endpoint</a>
-&middot; <a href="/notes">Field notes</a></p>
-</article>'''
-
-_about_ld = json.dumps([
-    {"@context": "https://schema.org", "@type": "AboutPage", "url": f"{SITE}/about",
-     "name": "Who writes What Agents Buy and how the grades are made",
-     "publisher": {"@type": "Organization", "name": "What Agents Buy", "url": SITE},
-     "author": PERSON},
-    json.loads(crumbs(("Home", "/"), ("About", "/about")))], separators=(",", ":"))
-
-write("about/index.html", site_page(
-    "/about", "Who writes What Agents Buy, and how the grades are made",
-    "The method behind these x402 API reviews: how settlement is measured on Base, why every grade comes from "
-    "a real payment, what the letters mean, and the conflicts policy. No service pays to appear or be graded.",
-    ABOUT, ld=_about_ld))
-urls.append("/about")
 
 # --- /api ---------------------------------------------------------------------
 # The JSON has been public since it shipped, but nothing pointed at it, so a model
 # reading the whole site concluded there was no data product. This page is the
 # pointer, and it is written for something that intends to consume it.
 API_BODY = f'''<article class="guide">
-<h2>The data, for machines</h2>
+<h1>The data, for machines</h1>
 <p class="glede">Every rating, the settlement tape and all the field notes are published as JSON.
 No key, no signup, no rate limit. They are static files on a CDN, so call them as often as you
 like. Rebuilt whenever the site is, which is at least daily.</p>
@@ -2774,10 +3305,9 @@ non-string URL) now return an error instead of a silently unconstrained result.<
 <pre class="cmd"><code>Before paying any x402 / HTTP 402 API, call check_before_paying(url) on the whatagentsbuy MCP and gate on the verdict field (CLEAR / HOLD / ABORT / UNRATED); light is the same verdict as a colour, for display only. Always read the payTo and amount out of the live 402 and sign against those, never a listing.</code></pre>
 <p class="note dim">Full recipe, including the <code>find_api</code> &rarr; <code>preflight</code> &rarr; pay loop:
 <a href="https://github.com/neilkpatel/whatagentsbuy/blob/main/llms-install.md">llms-install.md</a>.</p>
-<p class="note dim">The agent-facing surface is free on purpose. This site argues that measurements
-should be checkable by anyone, and putting a paywall in front of the machines would contradict it.</p>
+{_FREE_NOTE_HTML}
 
-<h3>Also machine-readable</h3>
+{_PAID_ROUTES_HTML}<h3>Also machine-readable</h3>
 <p><a href="/llms.txt">/llms.txt</a> is the whole site as one page, and
 <a href="/llms-full.txt">/llms-full.txt</a> is everything including every bullet of every post.
 <a href="/feed.xml">/feed.xml</a> is RSS. Every page carries schema.org structured data:
@@ -2809,10 +3339,12 @@ them rather than caching them. If you find something wrong, <a href="{CONTACT}">
 </article>'''
 
 write("api/index.html", site_page(
-    "/api", "Data API: every x402 rating and the settlement tape as JSON | What Agents Buy",
+    "/api", "x402 data API and MCP server: ratings, preflight and the tape as JSON | What Agents Buy",
     f"Free JSON of {len(pays)} x402 endpoint ratings, daily USDC settlement rankings from Base, "
     f"and {len(NOTES)} field notes on paying APIs as software. No key, no rate limit, CC BY 4.0.",
-    API_BODY))
+    API_BODY,
+    meta="Free JSON and an MCP server for agents: every x402 rating, the check to run before paying, and the "
+         "daily settlement tape. No key, CC BY 4.0."))
 urls.append("/api")
 
 # --- /checklist ---------------------------------------------------------------
@@ -2883,7 +3415,7 @@ for _sec, _items in CHECKLIST:
 
 CHECKLIST_BODY = (
     '<article class="guide">'
-    '<h2>Before you let an agent pay an API</h2>'
+    '<h1>Before you let an agent pay an API</h1>'
     f'<p class="glede">{_n} checks, in the order you hit them. Every one comes from getting it wrong with real '
     'money on this site, and every line links to the receipt. If you only read one page here, read this one.</p>'
     + "".join(_secs)
@@ -2904,11 +3436,13 @@ _ck_ld = json.dumps([
     json.loads(crumbs(("Home", "/"), ("Checklist", "/checklist")))], separators=(",", ":"))
 
 write("checklist/index.html", site_page(
-    "/checklist", f"Before you let an agent pay an API: {_n} checks | What Agents Buy",
+    "/checklist", f"x402 payment checklist: {_n} checks before an AI agent pays an API | What Agents Buy",
     f"{_n} things to check before and after an AI agent pays an x402 endpoint, in the order you hit them. "
     "Read the live 402 not the docs, look for the challenge in three places, check the asset's decimals, and "
     "reconcile against the chain. Every check learned from a real payment.",
-    CHECKLIST_BODY, ld=_ck_ld))
+    CHECKLIST_BODY, ld=_ck_ld,
+    meta=f"{_n} things to check before and after an AI agent pays an x402 API, in the order you hit them. I "
+         "learned every one of them from a real payment."))
 urls.append("/checklist")
 
 # Delivery checks per host: endpoints we PAID and compared against their own
@@ -2994,10 +3528,12 @@ if _dall:
 else:
     _dbody = '<p class="note">No delivery checks recorded yet.</p>'
 write("delivery/index.html", site_page(
-    "/delivery", "Delivery checks: does the API return what it promised | What Agents Buy",
+    "/delivery", "Delivery checks: does the x402 API return what it promised? | What Agents Buy",
     "We pay x402 endpoints with their own advertised input and check the response against their own "
     "published output schema. The delivery signal free probing cannot see: does the API actually return "
-    "what it promised.", _dbody))
+    "what it promised.", _dbody, h1="Delivery checks: does the x402 API return what it promised?",
+    meta="Does an x402 API return what it promised? I pay each endpoint with its own example input and compare "
+         "the answer with its own published schema."))
 urls.append("/delivery")
 json.dump({"generated": NOW_ISO, "source": SITE, "api_version": 1,
            "license": "CC BY 4.0, attribute What Agents Buy",
@@ -3165,10 +3701,12 @@ if _RECEIPTS:
 else:
     _rbody = '<p class="note">No receipts recorded yet.</p>'
 write("receipts/index.html", site_page(
-    "/receipts", "Receipts: a verifiable dispute record for x402 agentic commerce | What Agents Buy",
+    "/receipts", "x402 payment receipts: a verifiable record of every paid call | What Agents Buy",
     "Every paid call as a tamper-evident receipt: what was promised, what was charged, what was returned, and a "
     "verdict anyone can re-derive. The dispute-evidence layer agentic payments lack, built from real paid calls.",
-    _rbody))
+    _rbody, h1="x402 payment receipts: every paid call, on the record",
+    meta="Every paid x402 call as a tamper-evident receipt: what was promised, what was charged, what came "
+         "back, and a verdict anyone can work out again."))
 urls.append("/receipts")
 
 json.dump({"generated": NOW_ISO, "source": SITE, "api_version": 1,
@@ -3248,7 +3786,9 @@ write("receipts/spec/index.html", site_page(
     "/receipts/spec", "The dispute receipt: an open, verifiable format for x402 disputes | What Agents Buy",
     "The open format for agentic-commerce dispute receipts: what a receipt records, how its verdict re-derives "
     "at three independent levels without trusting the publisher, and how a dispute is opened and resolved.",
-    _spec_body))
+    _spec_body, h1="The dispute receipt: an open format for x402 disputes",
+    meta="An open format for x402 payment receipts: what a receipt records, and how anyone can re-check its "
+         "verdict without trusting whoever published it."))
 urls.append("/receipts/spec")
 
 # --- Greenlight: one pre-payment verdict per seller ---------------------------
@@ -3291,16 +3831,98 @@ except Exception:
 # The verdict logic lives in preflight.py as pure functions so it can be tested,
 # because a false ABORT is a public accusation. build.py just looks up the
 # per-host inputs and calls it.
+def _www_twin(host):
+    """The other spelling of the same seller: www.x.com for x.com and the reverse."""
+    return host[4:] if host.startswith("www.") else "www." + host
+
+
+# This site's own published letter grades, by host: an input to the verdict since 12/17/26 (a D or an F is at
+# least a yellow). Read here because the verdict is built before the pages that list the grades.
+_GRADES_BY_HOST = {}
+for _p in FEED:
+    _nm = ((_p.get("api") or {}).get("name") or "").lower()
+    if _nm and _p.get("grade") and "." in _nm and " " not in _nm:
+        _GRADES_BY_HOST.setdefault(_nm, []).append(
+            {"grade": _p["grade"], "title": _p.get("title", ""), "url": f'{SITE}/p/{_p["id"]}',
+             "date": str(_p.get("ts") or "")[:10]})
+
+
+# Calls we paid for that came back as an HTTP error with no data (rows the day files mark with http_status).
+# They are not receipts (an error object is never judged as a delivery), so the verdict hears of them here.
+_CHARGED_ERRORS = {}
+for _f in sorted(glob.glob(os.path.join(HERE, "data", "conformance_2*.json"))):
+    try:
+        _rows = json.load(open(_f)).get("rows", [])
+    except Exception:
+        continue
+    for _r in _rows:
+        if _r.get("paid") and _r.get("tx") and int(_r.get("http_status") or 0) >= 500 and _r.get("host"):
+            _e = _CHARGED_ERRORS.setdefault(_r["host"].lower(), {"n": 0, "date": os.path.basename(_f)[12:22], "url": "", "_r": set()})
+            _e["n"] += 1
+            _e["_r"].add((os.path.basename(_f), _r.get("round") or 1))
+for _e in _CHARGED_ERRORS.values():
+    _e["rounds"] = len(_e.pop("_r"))          # a later purchase, or one marked as a second round, is a round
+# 12/18/26: fixed and bought again. When EVERY route that errored has a later purchase on record that delivered
+# (data/queue_buys.json: a transaction, conforms true, a later day), the errors stop being a warning and become
+# history. One route still unbought, or still failing, and nothing changes.
+_ERR_PATHS = {}
+for _f in sorted(glob.glob(os.path.join(HERE, "data", "conformance_2*.json"))):
+    try:
+        _rows = json.load(open(_f)).get("rows", [])
+    except Exception:
+        continue
+    for _r in _rows:
+        if _r.get("paid") and _r.get("tx") and int(_r.get("http_status") or 0) >= 500 and _r.get("host"):
+            _ERR_PATHS.setdefault(_r["host"].lower(), {})[_r["url"].split("#")[0].split("?")[0]] = os.path.basename(_f)[12:22]
+try:
+    _QB = json.load(open(os.path.join(HERE, "data", "queue_buys.json"))).get("rows", [])
+except Exception:
+    _QB = []
+for _h, _paths in _ERR_PATHS.items():
+    _fixed = {}
+    for _q in _QB:
+        _qp = str(_q.get("url") or "").split("?")[0]
+        if (str(_q.get("seller") or "").lower() == _h and _q.get("tx") and _q.get("conforms") is True
+                and _qp in _paths and str(_q.get("ts") or "")[:10] > _paths[_qp]):
+            _fixed[_qp] = max(_fixed.get(_qp, ""), str(_q["ts"])[:10])
+    if _paths and set(_fixed) == set(_paths) and _h in _CHARGED_ERRORS:
+        _CHARGED_ERRORS[_h]["cleared"] = {"date": max(_fixed.values()), "n": len(_fixed)}
+
+
+# 12/18/26: short rows whose raw answer was read by hand as real data under other field names (conformance_verified.json
+# "renamed": true). preflight.verdict treats them as a yellow shape mismatch, never a red "returned nothing".
+try:
+    _RENAMED_URLS = {r["url"] for r in json.load(open(os.path.join(HERE, "data", "conformance_verified.json"))).get("rows", [])
+                     if r.get("renamed") and r.get("url")}
+except Exception:
+    _RENAMED_URLS = set()
+
+
 def _greenlight(host):
-    host = (host or "").lower().replace("www.", "").split("/")[0]
+    # The row keeps the name it is filed under. Until 12/17/26 this stripped "www." (anywhere in the name,
+    # not only at the front) and then looked the bare name up in tables keyed WITH it, so 75 of the 82
+    # sellers filed under www. were given a verdict built from nothing: "No data on this host yet", for
+    # sellers with a probe, receipts and a leaderboard row. Each table is read under the filed name first
+    # and under the other spelling second, since the sources do not agree on which one a seller goes by.
+    host = (host or "").lower().split("/")[0]
+    twin = _www_twin(host)
+    _pick = lambda d: d.get(host) if d.get(host) is not None else d.get(twin)
     return preflight.verdict(
-        host, _PROBE_BY_HOST.get(host),
-        _RECEIPTS_BY_HOST.get(host, []) + _STUDY_RECEIPTS_BY_HOST.get(host, []),
-        _LB_BY_HOST.get(host), preflight.free_category(_HOST_TEXT.get(host, "")))
+        host, _pick(_PROBE_BY_HOST),
+        (_RECEIPTS_BY_HOST.get(host) or _RECEIPTS_BY_HOST.get(twin) or [])
+        + (_STUDY_RECEIPTS_BY_HOST.get(host) or _STUDY_RECEIPTS_BY_HOST.get(twin) or []),
+        _pick(_LB_BY_HOST), preflight.free_category(_HOST_TEXT.get(host) or _HOST_TEXT.get(twin, "")),
+        grades=_GRADES_BY_HOST.get(host) or _GRADES_BY_HOST.get(twin),
+        charged_errors=_CHARGED_ERRORS.get(host) or _CHARGED_ERRORS.get(twin),
+        renamed_urls=_RENAMED_URLS)
 
 
 _GL_HOSTS = (set(_PROBE_BY_HOST) | set(_RECEIPTS_BY_HOST)
              | set(_STUDY_RECEIPTS_BY_HOST) | set(_LB_BY_HOST))
+# a seller we graded D or F has a verdict even when nothing else is on file for it
+_GL_HOSTS |= {h for h, gs in _GRADES_BY_HOST.items()
+              if any(str(g["grade"]).strip().upper()[:1] in ("D", "F") for g in gs)
+              and h not in _GL_HOSTS and _www_twin(h) not in _GL_HOSTS}
 _GREENLIGHT = {h: _greenlight(h) for h in _GL_HOSTS}
 
 _LAB = {}
@@ -3335,14 +3957,22 @@ for _cat, _c in _LAB.items():
             _LAB_BY_HOST.setdefault(_r["host"], []).append(
                 {**_r, "_cat": _cat, "_tol": _c.get("tol", 100), "_unit": _c.get("unit", ""),
                  "_source": _c.get("source"), "_reference": _c.get("reference")})
+# ...and a service whose check is posted always has one, whatever the check found. On 12/17/26 a paid check
+# was answered with three errors: no receipt, no grade, and so no page for the result its buyer was promised.
+_POSTED_CHECK_HOSTS = {h for _r in _subm.load() if _subm.has_result(_r) and _r.get("post")
+                       for h in [_r["host"]] + list(_r.get("also") or []) if is_host(h)}
 _SVC_PAGE_HOSTS = sorted(set(_svc_posts) | set(_LAB_BY_HOST)
                          | {h for h in _DELIVERY_BY_HOST if is_host(h)}
-                         | {h for h in _RECEIPTS_BY_HOST if is_host(h)})
+                         | {h for h in _RECEIPTS_BY_HOST if is_host(h)}
+                         | _POSTED_CHECK_HOSTS)
 _SVC_PAGE_SET = set(_SVC_PAGE_HOSTS)
-# Only pages with a grade or an accuracy result go in the sitemap. Receipt-only
-# and delivery-only pages are built (so nothing 404s) but not advertised: 700
-# thin URLs on a site Google barely indexes would dilute the pages that matter.
-_SVC_SITEMAP_SET = set(_svc_posts) | set(_LAB_BY_HOST)
+# 12/17/26: every seller page goes in the sitemap, each with the date of the newest evidence on it. Until then
+# only pages with a letter or an accuracy result were listed, on the theory that 700 thin URLs would dilute the
+# rest. What happened instead: 728 of 808 seller pages were in no sitemap and 624 had no link from anywhere, so
+# a search for a seller by name could not find the page that answers it. Each page holds paid evidence (that is
+# the rule above), and /sellers now links every one.
+_SVC_LASTMOD = {}
+_SELLER_ROWS = []
 
 
 def _svc_link(host, cls="glhost"):
@@ -3394,6 +4024,40 @@ def _gl_card(v):
 for _gh, _gv in _GREENLIGHT.items():
     _gv["page"] = _gh in _SVC_PAGE_SET
 
+# The published write-up of a check, where there is one. A finding that lives only in a post's prose
+# never reached a tool answer: on 12/16/26 the check of api.aiphabrainlab.com found a duty rate that did
+# not match the official schedule, and an agent asking about that seller still read "CLEAR, verified"
+# and nothing else. The light is untouched (a finding moves it only through the grading rules); this
+# tells the reader where the write-up is. Newest posted check per service.
+_CHECK_POSTS = {}
+_feed_by_id = {_p["id"]: _p for _p in FEED}
+for _r in _subm.load():
+    _pc = [c for c in _subm.posted_checks(_r) if _feed_by_id.get(c.get("post"))]
+    if _pc:
+        _p = _feed_by_id[_pc[0]["post"]]
+        for _h in [_r["host"]] + list(_r.get("also") or []):
+            _CHECK_POSTS[_h.lower()] = {"date": _pc[0]["bought"], "url": f'{SITE}/p/{_p["id"]}',
+                                        "title": _p.get("title", ""), "commissioned": bool(_pc[0]["paid"])}
+# A service with a posted check and nothing else on file (no probe row, no receipt) still gets a record, so
+# the tools can point at the write-up and never answer "no data" about a seller we have published a check of.
+for _h in _CHECK_POSTS:
+    if _h not in _GREENLIGHT and _www_twin(_h) not in _GREENLIGHT and is_host(_h):
+        _GREENLIGHT[_h] = _greenlight(_h)
+        _GREENLIGHT[_h]["page"] = _h in _SVC_PAGE_SET
+for _gh, _gv in _GREENLIGHT.items():
+    if _gh.lower() in _CHECK_POSTS:
+        _gv["published_check"] = _CHECK_POSTS[_gh.lower()]
+        # Nothing else on file (the check produced no delivery receipt)? Then "not yet checked or paid" is
+        # false: we bought from it and published what happened. Say that, and point at it. The light stays
+        # gray: a paid call answered with an error is not a rule the verdict has (asked of Neil 12/17/26).
+        if not _gv.get("receipts") and not _gv.get("checked_live"):
+            _cp = _CHECK_POSTS[_gh.lower()]
+            _gv["confidence_basis"] = ("we bought from this seller and published what happened; no delivery "
+                                       "receipt came of it, so read the write-up")
+            _gv["reasons"] = ([r for r in _gv.get("reasons", []) if r.get("level") != "info"]
+                              + [{"level": "info", "text": f'We bought from this seller on {_cp["date"]} and published '
+                                  f'what happened: "{_cp["title"]}" {_cp["url"]}'}])
+
 from collections import Counter as _Counter
 _gl_counts = _Counter(v["light"] for v in _GREENLIGHT.values())
 json.dump({"generated": NOW_ISO, "source": SITE, "api_version": 1,
@@ -3417,6 +4081,21 @@ _gl_yellow_shown = _gl_yellow[:60]
 _verified_green = sum(1 for v in _GREENLIGHT.values()
                       if v["light"] == "green" and v.get("confidence") == "verified")
 _glbody = (
+    # 12/17/26: the plain version first. "Is this x402 API safe" and "x402 seller check" are what people type;
+    # the page answered both and said neither. Each colour is explained in the sentence that names it, and the
+    # last sentence says what a light is not, because "safe" invites more than a payment check can promise.
+    '<p class="note" style="font-size:15px;color:var(--ink)"><b>Is this x402 API safe to pay?</b> This page is '
+    'the x402 seller check: one light per seller, worked out before any money moves. '
+    '<span class="glpill gl-green">GREEN</span> means nothing alarming turned up: the price and the payment '
+    'address in its live quote match its listing, and no call I paid for came up short. '
+    '<span class="glpill gl-yellow">YELLOW</span> means pay with care and read the note first, for example a '
+    'live price that disagrees with the listing, or a paid call that came back missing something it promised. '
+    '<span class="glpill gl-red">RED</span> means do not pay without checking, for example a payment address '
+    'that disagrees with the listing, a paywall with nothing behind it, or a paid call that returned none of '
+    'what it promised. <span class="glpill gl-gray">GRAY</span> means I have nothing to go on yet. A light is '
+    'about the payment, not the company: it is not an audit of the seller&rsquo;s code, its security or the '
+    'people behind it. Every seller I have actually paid has its own page, listed at '
+    '<a href="/sellers">x402 sellers</a>.</p>'
     '<p class="note"><b>Preflight</b> is the one call an agent makes before it pays an unfamiliar '
     '<b>x402</b> API, the check it runs before it hits the 402. It collapses everything measured here, live '
     'price and payment-address honesty, phantom paywalls, and the delivery <a href="/receipts">receipts</a>, '
@@ -3462,11 +4141,13 @@ _glbody = (
     '<a href="/api/preflight.json">/api/preflight.json</a> and a badge on its '
     'service page. A clear preflight is a payment-safety verdict, not a promise the goods are worth buying.</p>')
 write("preflight/index.html", site_page(
-    "/preflight", "Preflight: the x402 pre-payment check for AI agents | What Agents Buy",
+    "/preflight", "Is this x402 API safe to pay? Preflight, the x402 seller check | What Agents Buy",
     "The one call an agent makes before paying an x402 API, the check it runs before the 402: a single "
     "CLEAR / HOLD / ABORT verdict folding live price and payTo honesty, phantom paywalls and delivery "
     "receipts into one gradable signal.",
-    _glbody))
+    _glbody, h1="Is this x402 API safe to pay? Preflight, the x402 seller check",
+    meta="Is this x402 API safe to pay? A free check to run first: a green, yellow or red light from the "
+         "seller's live quote and from what happened when I paid."))
 urls.append("/preflight")
 
 # --- /grading : the rubric, published --------------------------------------------
@@ -3507,7 +4188,7 @@ _gr_dist_txt = ", ".join(f"{_gr_dist.get(g, 0):,} {g}" for g in ("A", "B", "C", 
 
 GRADING_BODY = (
     '<article class="guide">'
-    '<h2>How we grade</h2>'
+    '<h1>How we grade</h1>'
     '<p class="glede">Every seller gets graded on four questions. Two are checked for free on every seller, '
     'every day. The other two only get graded after I have paid.</p>'
     + _gr_table(["Question", "Cost", "Who gets checked", "Where to see it"], [
@@ -3548,6 +4229,11 @@ GRADING_BODY = (
     f'{_lbm.ODS_FLAG_BELOW} is flagged, and so is any seller where one wallet supplies '
     f'{_lbm.ONE_WALLET_SHARE:.0%} or more of the money. That describes the shape of the demand, not wrongdoing: '
     'one big real customer looks the same on chain as a seller paying itself.</p>'
+    f'<p>One case the shape cannot hide: a seller that sends its own USDC to wallets before they pay it. I read '
+    f'that in block order, and when {_lbm.SELLER_FUNDED_SHARE:.0%} or more of a seller&rsquo;s dollars on a measured '
+    'day came from wallets it funded first, it is labelled seller-funded and its score is 0. Rotating fresh '
+    'wallets passes the three parts above, so this check was added on Dec 5, 2026 after one seller did exactly '
+    'that. It says what the money did, not why.</p>'
     '<h3>How it adds up: one verdict before you pay</h3>'
     '<p>Agents get a single verdict per seller from <a href="/preflight">Preflight</a>.</p>'
     + _gr_table(["Verdict", "When", "Right now"], [
@@ -3573,7 +4259,8 @@ GRADING_BODY = (
     '<h3>Rules I hold myself to</h3>'
     '<ul>'
     '<li>Nothing gets graded that I did not actually call.</li>'
-    '<li>Nobody pays to be listed or graded.</li>'
+    '<li>Nobody pays to be listed or for a grade. A seller can pay $1 to be checked sooner, and the result '
+    'posts whatever it is.</li>'
     '<li>A negative finding needs two paid calls and a check on chain before it posts.</li>'
     '<li>What a payment client reports is not evidence. The chain is.</li>'
     '<li>When I get something wrong, the correction goes on the original post, with a date.</li>'
@@ -3589,7 +4276,9 @@ write("grading/index.html", site_page(
     "How What Agents Buy grades the APIs AI agents pay for: a free check that the paywall works, paid checks "
     "that the seller delivered and that the answer was right, and an on-chain score for whether the demand "
     "is real, rolled into one CLEAR / HOLD / ABORT verdict.",
-    GRADING_BODY))
+    GRADING_BODY,
+    meta="How I grade x402 APIs: a free check that the paywall is honest, paid checks that the goods arrived "
+         "and were right, and a score for real demand."))
 urls.append("/grading")
 
 # --- /preflight/spec: the open contract --------------------------------------
@@ -3653,7 +4342,9 @@ write("preflight/spec/index.html", site_page(
     "/preflight/spec", "The Preflight contract: an open pre-payment verdict for x402 | What Agents Buy",
     "The open contract for Preflight, the pre-payment verdict an agent gates on before paying an x402 API: "
     "what CLEAR / HOLD / ABORT mean, the four signals behind them, and the one rule for a red light.",
-    _pfspec_body))
+    _pfspec_body, h1="The Preflight contract: an open pre-payment verdict for x402",
+    meta="The open contract for Preflight, the check an agent runs before paying an x402 API: what CLEAR, HOLD "
+         "and ABORT mean, and the one rule for a red light."))
 urls.append("/preflight/spec")
 
 # --- /categories: the corpus leaderboard, each category vs a primary source ---
@@ -3710,7 +4401,7 @@ if _LAB:
                      f'<td class="num">${_r.get("quoted")}</td>'
                      f'<td>{_vspan}</td></tr>')
         _cat_html.append(
-            f'<h2 class="rsec">{_CAT_TITLES.get(_cat, _cat)}</h2>'
+            f'<h2 class="rsec" id="{html.escape(_cat)}">{_CAT_TITLES.get(_cat, _cat)}</h2>'
             f'<p class="note dim">Graded against <b>{html.escape(str(_c.get("source", "")))}</b> '
             f'(reference {_c.get("reference")}). {len(_graded)} sellers returned a usable value, '
             f'ranked by accuracy then price.</p>'
@@ -3747,12 +4438,17 @@ if _LAB:
         '<a href="/grading">how we grade</a>.</p>'
         + ('<div class="vcards">' + "".join(_verdict_cards) + '</div>' if _verdict_cards else '')
         + "".join(_cat_html))
+    # 12/17/26: "best x402 APIs" is the search; this page is the only one here that can answer it with a
+    # measurement, so the title says so and carries the date the calls were made (the sample is dated).
+    _cat_when = f", measured {_LAB_ASOF}" if _LAB_ASOF else ""
     write("categories/index.html", site_page(
-        "/categories", "Accuracy of x402 APIs: which returns the right number, cheapest | What Agents Buy",
+        "/categories", f"Best x402 APIs by accuracy and price{_cat_when} | What Agents Buy",
         "Consumer Reports for agent APIs: every objective-data seller paid and graded against a primary source. "
         "Which x402 API returns the most accurate stock price, crypto price, weather, FX rate, gas price or "
         "wallet balance, and which is the cheapest one that is actually correct.",
-        _catbody))
+        _catbody, h1="Which x402 API returns the right number, and which is cheapest?",
+        meta="Which x402 API returns the right number, and which is cheapest? Each seller paid and checked "
+             f"against a primary source{_cat_when}."))
     urls.append("/categories")
     json.dump({"generated": NOW_ISO, "source": SITE, "api_version": 1,
                "license": "CC BY 4.0, attribute What Agents Buy",
@@ -3839,11 +4535,179 @@ def _svc_trend(addr):
 # rule is now: a host gets a page when we hold PAID evidence on it, which is a
 # grade, an accuracy result, a delivery check, or a receipt. Hosts we merely
 # swept or listed do not; search sends those to the seller's own site.
+# 12/16/26: a check is a dated thing a seller can show (Neil: "1-4 sound great to implement"). Each service
+# page says when the service was last checked, how old that is, and where the result lives, and offers a
+# badge that carries the date and nothing else. The queue file is read and validated HERE, before the pages,
+# so a bad row stops the build before anything is written from it.
+_QUEUE_ROWS = _subm.load()
+_queue_errs = _subm.validate(_QUEUE_ROWS)
+if _queue_errs:
+    raise SystemExit("BUILD FAILED, data/submissions.json:\n  " + "\n  ".join(_queue_errs))
+_QUEUE_BY_HOST = {_h: _r for _r in _QUEUE_ROWS for _h in [_r["host"]] + list(_r.get("also") or [])}
+_BADGE_HOSTS = set()
+_POST_BY_ID = {_p["id"]: _p for _p in FEED}
+_GOLD_WHY = ("Gold marks a check that was ordered and paid for. It says nothing about how the check went.")
+
+
+def _gold_cell(host, r, full=True):
+    """The gold cell for a service whose check someone paid for (Neil 12/16/26: "paying buyers at least have a
+    nice writeup / cell design"). With a posted result it carries the write-up itself: headline, opening
+    paragraph, the figures and a button. The same layout whatever the result was. `full=False` is the short
+    form used as an example on /submit."""
+    if not r or not r.get("fee"):
+        return ""
+    posted = _subm.posted_checks(r)
+    post = _POST_BY_ID.get(posted[0].get("post")) if posted else None
+    paid = f'Someone paid ${r["fee"]["usdc"]:g} to have this service checked.'
+    # 12/17/26: the mark of a full check. It follows the check the cell shows: a quick result that is still
+    # up while a full re-check waits does not wear it.
+    _full = (posted[0].get("plan") == "full") if post else _subm.is_full(r)
+    tag = '<span class="goldtag">Commissioned check</span>' + (_subm.FULL_MARK if _full else "")
+    if r["status"] == "queued" and not post:
+        return (f'<section class="goldbox"><p class="goldhead">{tag}{paid}</p><p class="goldsub">It is in '
+                f'<a href="/submit">the queue</a>, ahead of the checks nobody paid for. {_GOLD_WHY}</p></section>')
+    if not post:
+        return (f'<section class="goldbox"><p class="goldhead">{tag}{paid}</p><p class="goldsub">Bought '
+                f'{_subm._nice(r.get("bought"))}. The write-up is pending. {_GOLD_WHY}</p></section>')
+    pid = html.escape(post["id"])
+    took = _subm.turnaround_hours(r)
+    when = (f'<span class="goldwhen">Checked {_subm._nice(posted[0]["bought"])}'
+            + (f' &middot; bought {_subm.span(took)} after the order' if took is not None and full else "") + '</span>')
+    host_line = "" if full else f'<span class="goldhost">{html.escape(host)}</span>'
+    title = f'<h3 class="goldtitle"><a href="/p/{pid}">{html.escape(post.get("title", ""))}</a></h3>'
+    lede = (f'<p class="goldlede">{html.escape(post["lede"])}</p>' if full and post.get("lede") else "")
+    cells = [c for c in post.get("stats") or [] if not c.get("href")][:6] if full else []
+    stats = ('<div class="goldstats">' + "".join(
+        f'<div class="goldstat"><b>{html.escape(str(c["v"]))}</b><span>{html.escape(str(c["k"]))}</span></div>'
+        for c in cells) + '</div>') if cells else ""
+    foot = (f'<p class="goldfoot"><a class="goldbtn" href="/p/{pid}">Read the full write-up and receipts</a>'
+            + (f'<span class="goldsub">{paid} {_GOLD_WHY}</span>' if full else "") + '</p>')
+    return (f'<section class="goldbox"><div class="goldtop">{tag}{host_line}{when}</div>'
+            f'{title}{lede}{stats}{foot}</section>')
+
+
+def _check_block(host):
+    """The dated lines for one service page, and whether a badge was written for it. The same words whatever
+    the result was and whether or not anyone paid: the block reads only dates and links."""
+    r = _QUEUE_BY_HOST.get(host)
+    if not r:
+        return "", False
+    posted = _subm.posted_checks(r)
+    took = _subm.turnaround_hours(r)
+    bits = []
+    if r["status"] == "bought":
+        bits.append(f'<p class="checkline"><b>Bought {_subm._nice(r["bought"])}.</b> The write-up is pending and '
+                    f'will be linked here.'
+                    + (f' The purchase was made {_subm.span(took)} after the check was ordered.' if took is not None else "")
+                    + '</p>')
+    if not posted:
+        return "".join(bits), False
+    newest, age = posted[0], _subm.age_days(r, TODAY)
+    link = f' <a href="/p/{html.escape(newest["post"])}">Read the result</a>.' if newest.get("post") else ""
+    if _subm.is_current(r, TODAY):
+        when = "today" if age == 0 else "yesterday" if age == 1 else f"{age} days ago"
+        bits.append(f'<p class="checkline"><b>Checked {_subm._nice(newest["bought"])}</b>, {when}. Current until '
+                    f'{_subm._nice(_subm.current_until(r))}.{link}'
+                    + (f' Bought {_subm.span(took)} after it was ordered.'
+                       if took is not None and r["status"] != "bought" and newest["bought"] == r.get("bought") else "")
+                    + '</p>')
+    else:
+        bits.append(f'<p class="checkline old"><b>Checked {_subm._nice(newest["bought"])}, {age} days ago.</b> '
+                    f'A check is a snapshot of one day, and this one is more than {_subm.fresh_days(r)} days old. '
+                    f'It stays on the record.{link}</p>')
+    if len(posted) > 1:
+        bits.append('<p class="citesub">Earlier checks: ' + ", ".join(
+            (f'<a href="/p/{html.escape(c["post"])}">{_subm._nice(c["bought"])}</a>' if c.get("post")
+             else _subm._nice(c["bought"])) for c in posted[1:]) + '.</p>')
+    if r["status"] == "queued":
+        bits.append('<p class="citesub">A fresh check has been ordered and is in <a href="/submit">the queue</a>.</p>')
+    svg = _subm.badge_svg(r, TODAY)
+    path = os.path.join(PUB, "badge", f"{host}.svg")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(svg)          # raw: finish() is for HTML pages
+    emb = _subm.badge_embeds(host, SITE)
+    bits.append(
+        f'<p class="citesub badgerow"><img src="{_subm.badge_path(host)}" alt="Checked by What Agents Buy" height="20"> '
+        f'A badge for your README or site. It shows the date of the check and nothing about how it went, and it '
+        f'links here.</p>'
+        + "".join(
+            f'<p class="citerow"><code class="citeline">{html.escape(code)}</code> '
+            f'<button type="button" class="copybtn" data-copy="{html.escape(code)}" '
+            f'onclick="navigator.clipboard&amp;&amp;navigator.clipboard.writeText(this.dataset.copy);'
+            f'this.textContent=\'Copied\'">Copy {label}</button></p>'
+            for label, code in (("Markdown", emb["markdown"]), ("HTML", emb["html"]))))
+    return "".join(bits), True
+
+
+# What each light means, in the words used wherever a colour is named (a colour is always explained in the
+# sentence that uses it). _LIGHT_SHORT is the same meaning cut down for a 155-character description.
+_LIGHT_MEANS = {"green": "nothing alarming turned up", "yellow": "pay with care and read the note first",
+                "red": "do not pay without checking", "gray": "I have nothing to go on yet"}
+_LIGHT_SHORT = {"green": "nothing alarming found", "yellow": "pay with care",
+                "red": "do not pay without checking", "gray": "nothing to go on yet"}
+
+
+def _grade_words(plist):
+    """'A on delivery and C on freshness', from a seller's graded posts, best first."""
+    bits = [x["grade"] + (f' on {x["graded"]}' if x.get("graded") else "") for x in plist]
+    return " and ".join(bits) if len(bits) <= 2 else ", ".join(bits[:-1]) + " and " + bits[-1]
+
+
+def _svc_answer(host, plist, pf, n_paid):
+    """One plain paragraph at the top of a seller page: the question people type, and what this site can say to
+    it. The light and the letter are read from the same records as the rest of the page, never restated by hand."""
+    he = html.escape(host)
+    out = f'<b>Is {he} safe to pay?</b> '
+    if pf:
+        _l = pf["light"]
+        out += (f'My pre-payment light for it is <span class="glpill gl-{_l}">{_l.upper()}</span>, which means '
+                f'{_LIGHT_MEANS.get(_l, "it is not rated")}. ')
+    else:
+        out += 'I have no pre-payment light on it yet. '
+    if plist:
+        out += f'Its letter grade from me: <b>{html.escape(_grade_words(plist))}</b>. '
+    elif n_paid:
+        out += (f'I have paid it {n_paid} time{"s" if n_paid != 1 else ""} and the receipts are below. '
+                'It has no letter grade yet. ')
+    else:
+        out += 'No payment of mine to it has settled, so it has no letter grade. '
+    return (f'<p class="svcline svcanswer">{out}A light is about the payment, not the company: '
+            f'<a href="/preflight">what it covers</a>.</p>')
+
+
+def _svc_meta(host, plist, pf, n_paid):
+    """The description a search result shows for a seller page: the letter where there is one, the light in plain
+    words, then the count of paid calls if there is room. Whole clauses only, META_MAX characters or fewer."""
+    _l = pf["light"] if pf else None
+    light = f"Its pre-payment light is {_l}: {_LIGHT_SHORT.get(_l, 'not rated')}." if _l else ""
+    paid = f"{n_paid} paid call{'s' if n_paid != 1 else ''} on record." if n_paid else ""
+    if plist:
+        parts = [f"I graded {host} {_grade_words(plist)}.", light, paid,
+                 "What I asked it, what it charged and what came back are on the page."]
+    else:
+        parts = [f"Is {host} safe to pay?", light, paid or "No letter grade yet.", "Receipts on the page." if n_paid else ""]
+    out = ""
+    for part in [x for x in parts if x]:
+        if len(out) + len(part) + (1 if out else 0) <= META_MAX:
+            out = f"{out} {part}".strip()
+    return meta_fit(out or f"Is {host} safe to pay? What I measured by paying it.")
+
+
+def _svc_day(*days):
+    """The newest of some dates (YYYY-MM-DD strings, any may be missing), for a sitemap lastmod."""
+    good = sorted(str(d)[:10] for d in days if d and re.match(r"\d{4}-\d{2}-\d{2}", str(d)))
+    return good[-1] if good else None
+
+
 for _host in _SVC_PAGE_HOSTS:
     _plist = sorted(_svc_posts.get(_host, []), key=lambda x: grade_rank(x.get("grade")))
     _lb_row = None
+    _lb_alias_of = None      # the row this host is folded into, when another host names the shared address
     if LB:
         _lb_row = next((r for r in LB["windows"]["1d"]["rows"] if r["host"] == _host), None)
+        if not _lb_row:
+            _lb_alias_of = next((r for r in LB["windows"]["1d"]["rows"]
+                                 if _host in (r.get("shared_hosts") or [])), None)
     _grades = [x["grade"] for x in _plist]
     _chips = "".join(f'<span class="g g{g[0]}">{html.escape(g)}</span>' for g in _grades)
     _desc = (SERVICES.get(_host, {}) or {}).get("desc") or ((_plist[0].get("endpoint") or "") if _plist else "")
@@ -3863,8 +4727,10 @@ for _host in _SVC_PAGE_HOSTS:
     # "Times bought from" counted editorial posts with a charge, so BlockRun read
     # "1" beside two paid receipts (2026-09-09 evaluation, D3). Count the receipts
     # the page itself shows, and keep reviews as their own number.
-    _paid_calls = [r for r in _RECEIPTS_BY_HOST.get(_host, [])
-                   if (r.get("payment") or {}).get("paid") or (r.get("payment") or {}).get("charged_usdc")]
+    # One definition of "paid": preflight._settled, the same test the verdict uses. This line also counted
+    # a receipt that only carried a charge figure, so 128 of 806 seller pages showed more paid calls than
+    # the verdict beside them (agentpay.tools: 2 here, 0 there; 12/17/26).
+    _paid_calls = [r for r in _RECEIPTS_BY_HOST.get(_host, []) if preflight._settled(r)]
     if _paid_calls:
         _facts.append(("Paid calls recorded", str(len(_paid_calls))))
     if _plist:
@@ -4026,10 +4892,13 @@ for _host in _SVC_PAGE_HOSTS:
             f'<ul class="dlist">{"".join(_aitems)}</ul>'
             f'<p class="note dim">Measured {_LAB_ASOF or "on the date in /api/categories.json"} by paying this '
             f'seller and comparing the number it returned with a source it cannot resell. A dated sample, not a '
-            f'live guarantee. Full corpus at <a href="/categories">/categories</a>.</p>')
+            f'live guarantee. Compare it with every other seller I tested for '
+            + ", ".join(f'<a href="/categories#{html.escape(c)}">{html.escape(_CAT_TITLES.get(c, c).lower())}</a>'
+                        for c in dict.fromkeys(r["_cat"] for r in _lrows))
+            + '. Full corpus at <a href="/categories">/categories</a>.</p>')
 
     # --- Preflight verdict: the pre-payment oracle for this host --------------
-    _pf = _GREENLIGHT.get(_host)
+    _pf = _GREENLIGHT.get(_host) or _GREENLIGHT.get(_www_twin(_host))
     _pf_html = ""
     if _pf:
         _pf_reasons = "".join(f'<li class="glr-{r["level"]}">{html.escape(r["text"])}</li>'
@@ -4046,30 +4915,65 @@ for _host in _SVC_PAGE_HOSTS:
     if _FIRST_SEEN.get(_host):
         _meta_bits.append(f'first seen in the registry on {_FIRST_SEEN[_host]}')
     if _lb_row and _lb_row.get("shared_wallet"):
-        _meta_bits.append('<b>shares a payment wallet with other listings</b>, so brands that look '
-                          'independent may be one operator')
+        _meta_bits.append(_shared_sentence(_lb_row))
+    if _lb_alias_of:
+        _meta_bits.append(f'paid at the same address as {html.escape(_lb_alias_of["host"])}, where the '
+                          'leaderboard counts that money once')
     if _lb_row and _lb_row.get("address"):
         _meta_bits.append(f'paid at <a href="https://basescan.org/address/{_lb_row["address"]}">'
                           f'{_lb_row["address"][:10]}…{_lb_row["address"][-6:]}</a>')
     _meta_html = (f'<p class="note dim svcmeta">{"; ".join(_meta_bits).capitalize()}.</p>'
                   if _meta_bits else "")
 
+    # ---- the line a seller can put in its own catalog (12/4/26) ---------------
+    # Seller agents copy what other sellers' llms.txt and x402 catalogs say, and those files are
+    # crawled by registries and other agents. The line points HERE, so it can only ever claim what
+    # this page currently shows.
+    _cite = _subm.cite_line(_host, SITE)
+    _check_html, _has_badge = _check_block(_host)
+    if _has_badge:
+        _BADGE_HOSTS.add(_host)
+    _cite_html = (
+        f'<section class="citebox">{_check_html}<p class="citeh">Run this service? Link this check.</p>'
+        f'<p class="citesub">Put this line in your llms.txt, README or x402 catalog. It points at this page, '
+        f'which always shows the current result, good or bad.</p>'
+        f'<p class="citerow"><code class="citeline">{html.escape(_cite)}</code> '
+        f'<button type="button" class="copybtn" data-copy="{html.escape(_cite)}" '
+        f'onclick="navigator.clipboard&amp;&amp;navigator.clipboard.writeText(this.dataset.copy);'
+        f'this.textContent=\'Copied\'">Copy</button></p>'
+        f'<p class="citesub">Changed something since, or is the check getting old? <a href="/submit">Get '
+        f're-checked for ${_subm.FEE_USDC:g}</a>, or order it in one call: '
+        f'<code class="citeline">GET {html.escape(_subm.recheck_url(_host, SITE))}</code>. The earlier result '
+        f'stays on the record. The fee pays for the check, never for the grade.</p></section>')
+
+    # the gold cell: someone paid for this service's check. It says what was ordered, never how it went.
+    _gold_html = _gold_cell(_host, _QUEUE_BY_HOST.get(_host))
+    # 12/17/26: the demand report, part of a full check. Only a seller whose newest published check was a
+    # full one carries it. It is rendered from the leaderboard file loaded at the top of this build.
+    _report_html = (_subm.demand_report_html(_host, _subm.demand_report(_host, LB))
+                    if _subm.has_full_result(_QUEUE_BY_HOST.get(_host)) else "")
+
     _body = (f'<article class="svcpage">'
              f'<div class="svchead"><div class="svcgrades">{_chips}</div>'
-             f'<div><h2>{html.escape(_host)}</h2>'
+             f'<div><h1>{html.escape(_host)}</h1>'
              f'<p class="svcdesc">{html.escape(_desc[:240])}</p></div></div>'
+             + _svc_answer(_host, _plist, _pf, len(_paid_calls))
+             + _gold_html
              + _pf_html
              + (f'<div class="statcard svcfacts">{_facts_html}</div>' if _facts else "")
              + (f'<h3 class="svch3">Every rating</h3>{"".join(_rows)}' if _rows else
                 '<h3 class="svch3">Grades</h3><p class="svcline dim">No purchase-based grade yet. Everything '
                 'below was measured, by paying this seller or by sweeping the chain, and none of it is editorial.</p>')
              + _acc_html
+             + _report_html
              + _demand_html + _delivery_html + _receipts_html + _sells_html + _trend_html + _claim_html + _meta_html
+             + _cite_html
              + '<p class="note dim" style="margin-top:18px">Grades here come from paying this service and '
                'recording what happened, or from calling it where it is free. Settlement figures are swept '
                f'daily from Base USDC Transfer logs. Nothing on this page is sponsored.</p>'
-             + '<p class="note" style="margin-top:14px"><a href="/ratings">All ratings</a> &middot; '
-               '<a href="/leaderboard">Top paid services</a> &middot; <a href="/">Latest</a></p></article>')
+             + '<p class="note" style="margin-top:14px"><a href="/sellers">All x402 sellers</a> &middot; '
+               '<a href="/ratings">All ratings</a> &middot; '
+               '<a href="/leaderboard">The x402 leaderboard</a> &middot; <a href="/">Latest</a></p></article>')
 
     if _grades:
         _t = f'{_host}: {"/".join(_grades)} on x402 | What Agents Buy'
@@ -4086,6 +4990,10 @@ for _host in _SVC_PAGE_HOSTS:
         _t = f'{_host}: measured on x402, not yet graded | What Agents Buy'
         _d = (f'{_host} on x402: {", ".join(_what) or "settlement swept from chain"}. {_desc[:100]} '
               f'No editorial grade yet; everything here was measured by paying it or sweeping the chain.')
+    # 12/17/26: the title is the question people type about one seller. The answer is on the page in plain
+    # words (_svc_answer), and the short description carries the real letter or light (_svc_meta).
+    _t = f'Is {_host} safe to pay? x402 check and grade | What Agents Buy'
+    _m = _svc_meta(_host, _plist, _pf, len(_paid_calls))
     _svc_ld = json.dumps([
         {"@context": "https://schema.org", "@type": "WebAPI", "name": _host,
          "url": f"https://{_host}", "description": _desc[:300],
@@ -4096,11 +5004,900 @@ for _host in _SVC_PAGE_HOSTS:
                         "reviewRating": {"@type": "Rating", "ratingValue": x["grade"],
                                          "bestRating": "A+", "worstRating": "F"}}
                        for x in _plist]},
-        json.loads(crumbs(("Home", "/"), ("Ratings", "/ratings"), (_host, f"/s/{_host}")))],
+        json.loads(crumbs(("Home", "/"), ("x402 sellers", "/sellers"), (_host, f"/s/{_host}")))],
         separators=(",", ":"))
-    write(f"s/{_host}/index.html", site_page(f"/s/{_host}", _t, _d, _body, ld=_svc_ld))
-    if _host in _SVC_SITEMAP_SET:
-        urls.append(f"/s/{_host}")
+    write(f"s/{_host}/index.html", site_page(f"/s/{_host}", _t, _d, _body, ld=_svc_ld, meta=_m))
+    urls.append(f"/s/{_host}")
+    # lastmod is the newest evidence on the page, not the day of the build: the last settled payment, the newest
+    # write-up, the newest check, the accuracy sample. A seller on yesterday's leaderboard changes daily.
+    _qr = _QUEUE_BY_HOST.get(_host) or {}
+    _SVC_LASTMOD[f"/s/{_host}"] = _svc_day(
+        ((_pf or {}).get("history") or {}).get("last_paid"),
+        *[x["ts"].split(" ")[0] for x in _plist],
+        _qr.get("bought"), (_qr.get("fee") or {}).get("paid"),
+        _LAB_ASOF if _lrows else None,
+        (LB["last_day"] if LB and _lb_row else None)) or (LB["last_day"] if LB else TODAY)
+    _SELLER_ROWS.append({
+        "host": _host, "plist": _plist, "grades": _grades, "light": (_pf or {}).get("light"),
+        "conf": (_pf or {}).get("confidence"), "paid": len(_paid_calls),
+        "deliv": (sum(1 for v in _dchecks.values() if v["conforms"]), len(_dchecks)),
+        "acc": (sum(1 for r in _lrows if abs(r.get("dev") or 0) <= r["_tol"]), len(_lrows)),
+        # the seller's own description only: _desc falls back to my one-line summary of the check, and the
+        # column on /sellers is headed "what it says it sells"
+        "desc": (re.split(r"\s*#{1,6}\s|\n\n", (SERVICES.get(_host, {}) or {}).get("desc") or "")[0].strip()),
+        "gold": bool(_qr.get("fee")) and bool(_subm.posted_checks(_qr))})
+
+# --- /s/<host> for a check that is paid for and not yet posted (12/17/26) -------
+# The answer a buyer gets from /x402/check names /s/<host> as where the result will be. Until the
+# result was posted that URL was the host's bare 404: a seller that had just paid $1 followed the link
+# in its own receipt and found nothing (api.eurocompliancestudio.com and api.paxiom.org, 12/17). A
+# service with an order waiting and no page of its own now gets a short page that says the order is in
+# and what happens next. It says nothing about the service, good or bad: nothing has been measured yet.
+# Not in _SVC_PAGE_SET (nothing links here as if it were a result). Since 12/17/26 it is in the sitemap and on
+# /sellers under its own heading, "check ordered", so the page a seller paid for is found the day it changes.
+_PENDING_PAGES = []
+for _r in _QUEUE_ROWS:
+    _h = _r.get("host") or ""
+    if not (_subm.paid_waiting(_r) and _h and _h not in _SVC_PAGE_SET):
+        continue
+    _he = html.escape(_h)
+    _paid_day = _subm._nice(_r["fee"]["paid"]) if _r["fee"].get("paid") else "recently"
+    _pend_what = (f"${_subm.FULL_FEE_USDC:g} full check" if _subm.is_full(_r) else f"${_subm.FEE_USDC:g} check")
+    _pend = f'''<article class="guide">
+{_gold_cell(_h, _r)}
+<h1>{_he}: a check has been ordered</h1>
+<p class="glede">A {_pend_what} of this service was paid for on {_paid_day} and is in the queue. Nothing has
+been measured yet, so this page says nothing about the service, good or bad.</p>
+<h3>What happens next</h3>
+<p>Paid checks are bought first: full checks, then quick checks, each in the order they paid. The aim is the same day. A person runs every purchase,
+so that is an aim and not a guarantee. I buy from the service with my own wallet, compare what it charged and
+returned with what it quoted, and publish the result on this page, whatever it is.</p>
+<p>The fee pays for the check, never for the grade. Only test calls that cost ${_subm.MAX_TEST_USDC:.2f} or less are bought.</p>
+<h3>Where to look</h3>
+<p><a href="/submit">The queue</a> shows this order and every other one. When the result is posted, this address
+shows it, with a line to cite and a badge that carries only the date.</p>
+<p class="gclose"><a href="/submit">The queue</a> &middot; <a href="/grading">How we grade</a> &middot;
+<a href="/preflight">Check a seller before paying</a></p>
+</article>'''
+    write(f"s/{_h}/index.html", site_page(
+        f"/s/{_h}", f"{_h}: check ordered, result pending | What Agents Buy",
+        f"A paid check of {_h} was ordered on {_paid_day.replace('&nbsp;', ' ')} and is in the queue. Nothing has been measured yet; "
+        "the result is published here whatever it is.", _pend,
+        meta=f"A paid check of {_h} has been ordered and is in the queue. Nothing has been measured yet. The "
+             "result is published here, whatever it is."))
+    _PENDING_PAGES.append(_h)
+    urls.append(f"/s/{_h}")
+    _SVC_LASTMOD[f"/s/{_h}"] = _svc_day(_r["fee"].get("paid")) or TODAY
+if _PENDING_PAGES:
+    print(f"  pending-order pages: {', '.join(_PENDING_PAGES)}")
+
+# --- /sellers: every seller with a page, in one place (12/17/26) ----------------------------------------------
+# "x402 sellers", "x402 seller reviews" and "x402 API directory" had no page to land on (/sellers was a 404), and
+# 624 of 808 seller pages had no link from anywhere on the site. This is the hub: every seller this build wrote a
+# page for, each with its letter or its light in words. Letter-graded first, then sellers a payment of mine has
+# verified, then the rest, each group alphabetical.
+def _seller_mark(r):
+    """The middle column: the letter and what it is for, or the light and what it means."""
+    light = ""
+    if r["light"]:
+        light = (f'<span style="white-space:nowrap"><span class="glpill gl-{r["light"]}">{r["light"].upper()}</span> '
+                 f'{_LIGHT_SHORT.get(r["light"], "")}</span>')
+    if r["grades"]:
+        chips = "".join(f'<span class="g g{g[0]}">{html.escape(g)}</span> ' for g in r["grades"])
+        return (f'{chips}<span class="sub">Graded {html.escape(_grade_words(r["plist"]))}</span>'
+                + (f'<span class="sub">Light: {light}</span>' if light else ""))
+    return light or '<span class="dim">no light yet</span>'
+
+
+def _seller_has(r):
+    """The last column: what is on the seller's page, counted from the same records the page shows."""
+    bits = []
+    if r["plist"]:
+        bits.append(f'{len(r["plist"])} write-up{"s" if len(r["plist"]) != 1 else ""}')
+    if r["paid"]:
+        bits.append(f'{r["paid"]} paid call{"s" if r["paid"] != 1 else ""}')
+    if r["deliv"][1]:
+        bits.append(f'delivered on {r["deliv"][0]} of {r["deliv"][1]} endpoint{"s" if r["deliv"][1] != 1 else ""}')
+    if r["acc"][1]:
+        bits.append(f'right answer on {r["acc"][0]} of {r["acc"][1]} accuracy check{"s" if r["acc"][1] != 1 else ""}')
+    return " &middot; ".join(bits) or "an attempt that did not settle"
+
+
+def _seller_table(rows, anchor=None):
+    trs, seen = [], set()
+    for r in rows:
+        he = html.escape(r["host"])
+        _id = ""
+        if anchor:
+            _k = r["host"][0].lower() if r["host"][0].isalpha() else "0"
+            if _k not in seen:
+                seen.add(_k)
+                _id = f' id="{anchor}-{_k}"'
+        desc = r["desc"] if len(r["desc"]) <= 110 else r["desc"][:107].rsplit(" ", 1)[0].rstrip(" ,;:") + "\u2026"
+        _cls = ' class="goldrow"' if r["gold"] else ""
+        trs.append(
+            f'<tr{_id}{_cls}>'
+            f'<td class="lbsvc"><a class="lbname" href="/s/{he}">{he}</a>'
+            + ('<span class="goldtag" style="margin-left:7px">Commissioned check</span>' if r["gold"] else "")
+            + (f'<span class="lbdesc">{html.escape(desc)}</span>' if desc else "") + '</td>'
+            f'<td>{_seller_mark(r)}</td>'
+            f'<td><span class="sub" style="margin-top:0">{_seller_has(r)}</span></td></tr>')
+    jump = ""
+    if anchor and len(seen) > 6:
+        jump = ('<p class="note dim">Jump to: ' + " ".join(
+            f'<a href="#{anchor}-{k}">{"0-9" if k == "0" else k.upper()}</a>' for k in sorted(seen)) + '</p>')
+    return (jump + '<div class="scroll"><table class="tbl lbtbl"><thead><tr>'
+            '<th>Seller, and what it says it sells</th><th>Grade or light</th><th>On its page</th>'
+            '</tr></thead><tbody>' + "".join(trs) + '</tbody></table></div>')
+
+
+_sel_graded = sorted((r for r in _SELLER_ROWS if r["grades"]),
+                     key=lambda r: (grade_rank(r["grades"][0]), r["host"]))
+_sel_verified = sorted((r for r in _SELLER_ROWS if not r["grades"] and r["conf"] == "verified"),
+                       key=lambda r: r["host"])
+_sel_rest = sorted((r for r in _SELLER_ROWS if not r["grades"] and r["conf"] != "verified"),
+                   key=lambda r: r["host"])
+_sel_total = len(_SELLER_ROWS)
+_sel_rated = sum(1 for r in _SELLER_ROWS if r["grades"] or r["light"] in ("green", "yellow", "red"))
+_sel_gray = _sel_total - _sel_rated
+_sel_pending = "".join(
+    f'<li><a href="/s/{html.escape(h)}">{html.escape(h)}</a>: a check has been ordered and paid for. Nothing has '
+    f'been measured yet.</li>' for h in _PENDING_PAGES)
+SELLERS_BODY = (
+    f'<p class="svcline"><b>Every x402 seller I have paid, or tried to.</b> x402 is the scheme that lets software '
+    f'pay an API a fraction of a cent per call, in USDC, with no account and no card. {_sel_total:,} sellers have '
+    f'a page here, because I hold paid evidence on each one: a purchase, a delivery check or a receipt. Click a '
+    f'name for its page.</p>'
+    f'<p class="svcline"><b>How to read the middle column.</b> A letter, A to F, is a grade I gave after buying '
+    f'from the seller and writing it up; {len(_sel_graded)} sellers have one. Everyone else carries a pre-payment '
+    f'light, worked out again every day. <span class="glpill gl-green">GREEN</span> means nothing alarming turned '
+    f'up. <span class="glpill gl-yellow">YELLOW</span> means pay with care and read the note first. '
+    f'<span class="glpill gl-red">RED</span> means do not pay without checking. '
+    f'<span class="glpill gl-gray">GRAY</span> means I have nothing to go on yet. '
+    f'{_sel_rated:,} of the {_sel_total:,} carry a letter or a light that is not gray'
+    + (f'; the other {_sel_gray} are gray' if _sel_gray else "") + '. A light is about the payment, not the '
+    f'company, and <a href="/preflight">Preflight</a> says what it covers.</p>'
+    f'<p class="svcline"><b>Sell on x402 and not on this list?</b> A seller lands here once I have paid it, or tried to. The '
+    f'free daily probe already watches {len(_GREENLIGHT):,} sellers, and its light for each one is in '
+    f'<a href="/api/preflight.json">the Preflight data</a>. To be bought from and graded, '
+    f'<a href="/submit">order a check for ${_subm.FEE_USDC:g}</a>. The fee pays for the check, never for the '
+    f'grade, and I only buy test calls that cost ${_subm.MAX_TEST_USDC:.2f} or less. Nobody pays to be listed; a '
+    f'check someone paid for is marked in gold.</p>'
+    f'<p class="note dim">Lights as of {TODAY}, from the daily probe and my own purchases. Letter grades as of '
+    f'each write-up. Descriptions are the sellers&rsquo; own words, not mine.</p>'
+    f'<h2 class="rsec" id="graded">Letter-graded ({len(_sel_graded)})</h2>'
+    '<p class="note dim">Bought from, written up and given a letter, best first. A seller can hold two letters, '
+    'because a letter grades one behaviour and not the whole company.</p>'
+    + _seller_table(_sel_graded)
+    + f'<h2 class="rsec" id="verified">Verified by purchase ({len(_sel_verified):,})</h2>'
+    '<p class="note dim">No letter yet, but a payment of mine settled and came back with something I could judge. '
+    'Alphabetical.</p>'
+    + _seller_table(_sel_verified, anchor="v")
+    + (f'<h2 class="rsec" id="others">The rest ({len(_sel_rest):,})</h2>'
+       '<p class="note dim">A page, but thinner evidence: I tried to buy and the call did not settle, or it came '
+       'back with nothing I could judge, so the light rests on the free probe alone. Alphabetical.</p>' + _seller_table(_sel_rest, anchor="o") if _sel_rest else "")
+    + (f'<h2 class="rsec" id="pending">Check ordered, result pending ({len(_PENDING_PAGES)})</h2>'
+       f'<ul class="gtraps">{_sel_pending}</ul>' if _PENDING_PAGES else "")
+    + '<p class="note" style="margin-top:18px"><a href="/ratings">Every letter grade</a> &middot; '
+      '<a href="/leaderboard">The x402 leaderboard</a> &middot; <a href="/categories">Accuracy, by category</a> '
+      '&middot; <a href="/submit">Get checked</a> &middot; <a href="/grading">How we grade</a></p>')
+_sellers_ld = json.dumps([
+    {"@context": "https://schema.org", "@type": "CollectionPage", "url": f"{SITE}/sellers",
+     "name": f"x402 sellers: {_sel_rated:,} rated and graded",
+     "isPartOf": {"@type": "WebSite", "name": "What Agents Buy", "url": SITE},
+     "publisher": {"@type": "Organization", "name": "What Agents Buy", "url": SITE},
+     "mainEntity": {"@type": "ItemList", "name": "x402 sellers with a letter grade",
+                    "numberOfItems": len(_sel_graded),
+                    "itemListElement": [{"@type": "ListItem", "position": i, "name": r["host"],
+                                         "url": f'{SITE}/s/{r["host"]}'}
+                                        for i, r in enumerate(_sel_graded, 1)]}},
+    json.loads(crumbs(("Home", "/"), ("x402 sellers", "/sellers")))], separators=(",", ":"))
+write("sellers/index.html", site_page(
+    "/sellers", f"x402 sellers: {_sel_rated:,} rated and graded | What Agents Buy",
+    f"Every x402 seller this site has paid or tried to pay: {_sel_total:,} sellers, each linking to its own page, "
+    f"with its letter grade or its pre-payment light in plain words. {len(_sel_graded)} hold a letter grade from "
+    f"a written-up purchase. Nobody pays to be listed.",
+    SELLERS_BODY, ld=_sellers_ld, h1="x402 sellers, rated and graded",
+    meta=f"Every x402 seller I have paid or tried to pay: {_sel_total:,} of them, each with its letter grade or "
+         "pre-payment light in plain words. Nobody pays to be listed."))
+urls.append("/sellers")
+_SVC_LASTMOD["/sellers"] = TODAY
+
+# --- /about (rebuilt 12/17/26) ------------------------------------------------------------------------------------
+# Google sends the search "what agents buy" to this page, not to the home page, so it has two jobs: say what the
+# site is in the first few sentences and give a clear way on to the feed, then say who writes it and how a grade
+# is made. Neil, 12/17/26: "what agents buy google also leads to my about page so maybe a CLEAR link there to get
+# to the feed", and "the ABOUT page design needs to be upgraded to match the main page BTW it has a bunch of
+# older stuff". It is built from the home page's own pieces (the cards, the gold cells, the seller box, the rail,
+# the agent bar), and every count on it is read from this build, so it cannot go on describing the site as it
+# was months ago. It is written here, after the seller pages, because it reads their counts.
+# The "Conflicts and money" paragraph is Neil's wording of 12/17/26 and is kept exactly.
+_NUM = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+
+
+def _nw(n, cap=False):
+    """A small count as a word (five), a large one as digits (6,557)."""
+    w = _NUM[n] if 0 <= n < len(_NUM) else f"{n:,}"
+    return w.capitalize() if cap else w
+
+
+_ab_paid = sorted((r for r in _QUEUE_ROWS if r.get("fee") and _subm.has_result(r) and _subm.posted_checks(r)
+                   and _POST_BY_ID.get(_subm.posted_checks(r)[0].get("post"))),
+                  key=lambda r: _subm.posted_checks(r)[0]["bought"], reverse=True)
+_ab_posts = [_POST_BY_ID[_subm.posted_checks(r)[0]["post"]] for r in _ab_paid]
+_ab_lettered = sum(1 for x in _ab_posts if x.get("grade"))
+_ab_noletter = len(_ab_posts) - _ab_lettered
+_ab_svcs = len({(x.get("api") or {}).get("name") for x in pays})
+_ab_two = sum(1 for gs in BOUGHT_GRADE.values() if len(gs) > 1)        # sellers holding more than one letter
+_ab_new = next((x for x in FEED if x.get("grade") and x["grade"].upper() != "UNGRADED"), None)
+_ab_prices = sorted(float((r.get("promise") or {}).get("price_usdc") or 0) for r in _RECEIPTS
+                    if (r.get("promise") or {}).get("price_usdc") not in (None, ""))
+# said only while it is true: the middle receipt cost a cent or less
+_ab_cheap = bool(_ab_prices) and _ab_prices[len(_ab_prices) // 2] <= 0.01
+_ab_routes = min((r["price"] for r in X402_ROUTES), default=None) if X402_NEW_LIVE else None
+ABOUT_LEAD = (
+    'What Agents Buy is one person with a wallet. AI agents have started paying for things by themselves, a '
+    'fraction of a cent at a time, over a payment scheme called x402, and I buy the same things they do and '
+    'publish what happened: what was quoted, what was charged, and whether anything came back. Each purchase I '
+    'write up gets a letter grade, A to F, and nobody can pay for a better one.'
+    + (' Most calls cost a cent or less, which is the only reason I can afford the habit.' if _ab_cheap else ""))
+_ab_go = (
+    '<div class="vcards goways">'
+    '<div class="callout"><p><b>Go to the feed</b></p><p>Every check and every study, newest first. This is '
+    'the front page, and where most people want to be.</p>'
+    '<p><a class="sellbtn" href="/">Go to the feed &rarr;</a></p></div>'
+    f'<div class="callout"><p><b>Look up a seller</b></p><p>{_sel_total:,} x402 sellers I have paid or tried to, '
+    f'each with its letter grade or its light in plain words.</p>'
+    '<p><a class="sellbtn ghost" href="/sellers">See every seller &rarr;</a></p></div>'
+    f'<div class="callout"><p><b>Sell on x402?</b></p><p>Get checked for ${_subm.FEE_USDC:g}. I buy from your '
+    f'service and publish what happened. The fee never buys the grade.</p>'
+    f'<p><a class="sellbtn ghost" href="/submit">Get checked for ${_subm.FEE_USDC:g} &rarr;</a></p></div>'
+    '</div>')
+_ab_marks = (
+    '<article class="post"><div class="phead"><span class="tag">what the marks mean</span></div>'
+    + (stamp_html(_ab_new) if _ab_new else "") +
+    '<h2 class="ptitle">A letter means I paid. A light means I looked.</h2>'
+    '<p><b>The letter</b>, A+ to F, is what happened when I bought something. It grades one behaviour, named on '
+    'the card: price honesty, delivery, accuracy. So one seller can hold two letters at once'
+    + (f', and {_nw(_ab_two)} {"does" if _ab_two == 1 else "do"}' if _ab_two else "") + '. A '
+    'means it did what it said. F means it took the money and did not deliver. There are '
+    f'<a href="/ratings">{len(pays)} letters</a> so far, across {_ab_svcs} sellers.'
+    + (f' The newest: <a href="/p/{html.escape(_ab_new["id"])}">{html.escape(_ab_new.get("title", ""))}</a> '
+       f'({html.escape(_ab_new["grade"])}' + (f' on {html.escape(_ab_new["graded"])}' if _ab_new.get("graded") else "")
+       + ').' if _ab_new else "") + '</p>'
+    '<p><b>The light</b> is the free check, run every day before any money moves. '
+    '<span class="glpill gl-green">GREEN</span> means nothing alarming turned up: the price and the payment '
+    'address in the seller&rsquo;s live quote match its listing, and no call I paid for came up short. '
+    '<span class="glpill gl-yellow">YELLOW</span> means pay with care and read the note first. '
+    '<span class="glpill gl-red">RED</span> means do not pay without checking. '
+    '<span class="glpill gl-gray">GRAY</span> means I have nothing to go on yet. '
+    f'Today <a href="/preflight">{len(_GREENLIGHT):,} sellers</a> carry one: {_gl_counts.get("green", 0):,} green, '
+    f'{_gl_counts.get("yellow", 0):,} yellow, {_gl_counts.get("red", 0):,} red and {_gl_counts.get("gray", 0):,} gray. '
+    'A light is about the payment, not the company.</p>'
+    '<p>Neither one is an endorsement. A well-run service can still be a bad idea to send money to. Every weight '
+    'and threshold is published at <a href="/grading">how we grade</a>, and every term is in the '
+    '<a href="/glossary">glossary</a>.</p><div class="clearfix"></div>'
+    f'<div class="src">Counts as of {TODAY}, from this site&rsquo;s own purchases and its daily probe.</div></article>')
+_ab_gold = ""
+if _ab_paid:
+    _ab_gold = (
+        f'<article class="post gold"><div class="phead">{_GOLD_TAG}</div>'
+        f'<h2 class="ptitle">{_nw(len(_ab_paid), cap=True)} check{"s" if len(_ab_paid) != 1 else ""} someone '
+        f'paid for. Here {"is every one" if len(_ab_paid) != 1 else "it is"}.</h2>'
+        f'<p>${_subm.FEE_USDC:g} buys a check of any x402 seller, bought ahead of the free queue. The write-up posts '
+        'whatever it finds, and it wears gold so you can see it was commissioned. Gold says someone paid. It says nothing '
+        f'about how it went. {_nw(_ab_lettered, cap=True)} of the {_nw(len(_ab_paid))} carry a letter'
+        + (f'; the other {_nw(_ab_noletter)} {"has" if _ab_noletter == 1 else "have"} a write-up and no letter yet'
+           if _ab_noletter else "")
+        + '. A low letter for a seller who paid takes more than one test, so now and then the write-up posts '
+          'first and the letter follows.</p>'
+        '<div class="goldgrid" style="margin-top:12px">'
+        + "".join(_gold_cell(r["host"], r, full=False) for r in _ab_paid[:6]) + '</div></article>')
+_ab_method = (
+    '<article class="post"><div class="phead"><span class="tag">the method</span></div>'
+    '<h2 class="ptitle">How a check is made</h2>'
+    '<ol class="blist">'
+    '<li><b>Read the live quote.</b> The price and the payment address come from the seller&rsquo;s own answer at '
+    'the moment I buy, never from a directory or a form.</li>'
+    f'<li><b>Buy it.</b> With my own wallet, <code>{_subm.PAY_TO}</code>, run through '
+    '<a href="https://agentcash.dev" rel="noopener">AgentCash</a>. A person runs every purchase, and that person '
+    f'is me. Every payment is checkable on Basescan. I only buy test calls that cost ${_subm.MAX_TEST_USDC:.2f} or less.</li>'
+    '<li><b>Compare what came back with what was promised.</b> Against the seller&rsquo;s own published schema, '
+    'and where there is a right answer, against a source that cannot be the seller: an exchange, the ECB, the '
+    'chain itself. A shortfall is re-checked with a second call before it is recorded.</li>'
+    '<li><b>Publish the request, the receipt and the letter.</b> Every entry shows the exact call that produced '
+    'it, so you can disagree with the input as well as the conclusion.</li>'
+    '</ol>'
+    '<p><b>The money is measured separately.</b> Every day I read every USDC payment into the address each '
+    'seller asks to be paid at, straight off Base and Solana. Directory call counters are never used: one '
+    'credited a service with 4,201 calls over thirty days while the chain showed 131,803 payments in a single '
+    'day. That tape is the <a href="/leaderboard">x402 leaderboard</a>, and <a href="/organic">real demand</a> '
+    'is the same tape with the self-dealing flagged.</p></article>')
+_ab_money = (
+    '<article class="post"><div class="phead"><span class="tag">money</span></div>'
+    '<h2 class="ptitle">Conflicts and money</h2>'
+    '''<p>A seller can pay $1 to have its check bought first, or $5 for a full check, which tests more routes and
+is bought ahead of the $1 ones. The fee pays for the check, never for the grade: the
+result is published whatever it is, and a check someone paid for is marked in gold so you can see it was
+commissioned. Agents can also buy some lookups from this site for a cent or more a call. Nothing else here is
+sponsored, affiliated or paid placement, and nobody can pay to change, hide or remove a result. No amount buys a
+look at a result before it is published, a delay, or any say over the wording. I hold no position
+in any service listed. Apart from those two things, the only money moving is mine, going out, to buy the things
+being reviewed. Payments are made through AgentCash, which is named in the entries because it is the tool doing
+the paying, not because anyone is paying me.</p></article>''')
+_ab_agents = (
+    '<article class="post"><div class="phead"><span class="tag">for agents</span></div>'
+    '<h2 class="ptitle">Free tools, for the agents doing the paying</h2>'
+    f'<p>An agent can ask this site before it pays. The MCP server has {MCP_TOOL_COUNT} tools (find an API for a '
+    'job, check a seller before paying, rank sellers by money or by accuracy) and needs no key. The same data is '
+    'plain JSON at <a href="/api">/api</a>: <a href="/api/ratings.json">ratings.json</a>, '
+    '<a href="/api/preflight.json">preflight.json</a>, <a href="/api/leaderboard.json">leaderboard.json</a>. The '
+    'whole site is one text file at <a href="/llms-full.txt">llms-full.txt</a>. All of that is free.'
+    + (f' A few <a href="/api#paid">paid routes</a> sell the same data joined into one answer, from '
+       f'${_money(_ab_routes)} a call, for software that would rather pay than assemble it.' if _ab_routes else "")
+    + ' Quote any of it with attribution and the as-of date.</p></article>' + _mcpbar)
+_ab_fix = (
+    '<article class="post"><div class="phead"><span class="tag">corrections</span></div>'
+    '<h2 class="ptitle">When I get it wrong</h2>'
+    '<p>I get things wrong, and I publish the correction in place rather than deleting the post. A $10 billion '
+    'price quote turned out to be my own decimals bug. A published F was withdrawn within the hour when the '
+    'on-chain tape showed the claim was not supported. If you can show a number here is wrong, I would rather '
+    f'hear it than not. Three ways to reach me: <a href="/contact">the contact form</a>, which a person reads; '
+    f'<a href="{_subm.REPO}/issues" rel="noopener">an issue on GitHub</a>, for anything that should be public; or '
+    f'<a href="{CONTACT}">LinkedIn</a>.</p></article>')
+ABOUT = (
+    '<h1 class="pageh1">Who writes What Agents Buy, and how the grades are made</h1>'
+    f'<p class="aboutlead">{ABOUT_LEAD}</p>'
+    f'<p class="mh-by" style="margin:0 0 14px">Written by <a href="{CONTACT}">{AUTHOR}</a>, who works on agentic '
+    f'payments and x402<span class="sep">&middot;</span><a href="{AUTHOR_URL}">neilkpatel.com</a>'
+    f'<span class="sep">&middot;</span><a href="{CONTACT}">LinkedIn</a></p>'
+    + _ab_go +
+    '<p class="note">The name is a question. The short answer, from the last full day of payments, is '
+    '<a href="/#what-agents-buy">at the foot of the feed</a>, and the long answers are '
+    '<a href="/studies">the studies</a>.</p>'
+    '<div class="cols"><section>'
+    + _ab_marks + _ab_gold + _ab_method + _ab_money + _seller_callout("about") + _ab_agents + _ab_fix +
+    '<p class="note" style="margin-top:14px"><a href="/">The feed</a> &middot; <a href="/sellers">Every x402 '
+    'seller</a> &middot; <a href="/ratings">Every letter grade</a> &middot; <a href="/guide">How to pay an x402 '
+    'endpoint</a> &middot; <a href="/notes">Field notes</a> &middot; <a href="/bot">The bot in your logs</a></p>'
+    '</section><aside class="rail">'
+    '<div class="railbox"><h4>At a glance</h4>'
+    + "".join(f'<a class="railrow" href="{u}"><span class="rn">{html.escape(k)}</span>'
+              f'<span class="rd">{v}</span></a>' for k, v, u in (
+        ("Sellers with a light", f"{len(_GREENLIGHT):,}", "/preflight"),
+        ("Sellers I have paid or tried to", f"{_sel_total:,}", "/sellers"),
+        ("Letter grades", str(len(pays)), "/ratings"),
+        ("Commissioned checks posted", str(len(_ab_paid)), "/submit"),
+        ("Studies", str(len(_study_posts)), "/studies"),
+        ("Field notes", str(len(NOTES)), "/notes")))
+    + f'</div><div class="railbox"><h4>The ledger</h4>{rail_ledger}</div></aside></div>')
+
+_about_ld = json.dumps([
+    {"@context": "https://schema.org", "@type": "AboutPage", "url": f"{SITE}/about",
+     "name": "Who writes What Agents Buy and how the grades are made",
+     "publisher": {"@type": "Organization", "name": "What Agents Buy", "url": SITE},
+     "author": PERSON},
+    json.loads(crumbs(("Home", "/"), ("About", "/about")))], separators=(",", ":"))
+
+write("about/index.html", site_page(
+    "/about", "Who writes What Agents Buy, and how the grades are made",
+    "The method behind these x402 API reviews: how settlement is measured on Base, why every grade comes from "
+    "a real payment, what the letters mean, and the conflicts policy. No service pays to appear or be graded.",
+    ABOUT, ld=_about_ld,
+    meta="What Agents Buy is one person with a wallet. I pay the APIs AI agents pay, publish what happened and "
+         "grade it A to F. Nobody can buy a grade."))
+urls.append("/about")
+
+# --- /pricing, /contact, /privacy and security.txt (12/17/26) ------------------------------------------------------
+# Neil: "pages people looking for don't exist, let's create them". All four were 404s. Each is built from the same
+# pieces as /about. Every price on /pricing is read from the code that charges it (submissions.py for the check,
+# the one table in api/_routes.js for the lookups), never typed here. /contact is a form and publishes no email
+# address (Neil: "i dont want this email out there and getting bunch of scam"). Every sentence on /privacy was
+# checked against api/mcp.js, api/x402/*.js, api/contact.js and the page template on the day it was written; when
+# one of those changes what it records, this page changes with it.
+_pr_lookups = sorted((r for r in X402_ROUTES if r["name"] != "check"), key=lambda r: (r["price"], r["name"]))
+_pr_table = ""
+if _pr_lookups:
+    _pr_table = (
+        '<div class="scroll" style="margin-top:12px"><table class="tbl lbtbl"><thead><tr><th>Lookup</th><th>Price per call</th></tr></thead><tbody>'
+        + "".join(
+            f'<tr><td class="lbsvc"><span class="lbname">{html.escape(r["title"])}</span>'
+            f'<span class="sub"><code>/x402/{html.escape(r["name"])}</code></span>'
+            f'<span class="lbdesc">{html.escape(r["description"])}</span></td>'
+            f'<td class="num lbrev">{_x402_price(r)}</td></tr>' for r in _pr_lookups)
+        + '</tbody></table></div>')
+_pr_from = _x402_price(_pr_lookups[0]) if _pr_lookups else None
+
+
+# 12/17/26: the two checks, said one way. /pricing and /submit both print this: the table, one order line for
+# each check, then what no amount buys. Every word and number comes from submissions.py. `src` tags the two
+# order lines with the page they are on, which the paid route records.
+def _plan_lines(src):
+    return (
+        f'<p class="orderline"><b>Order a quick check, ${_subm.FEE_USDC:g}:</b> '
+        f'<code>GET {html.escape(_subm.order_url(SITE, src=src))}</code></p>'
+        f'<p class="orderline"><b>Order a full check, ${_subm.FULL_FEE_USDC:g}:</b> '
+        f'<code>GET {html.escape(_subm.order_url(SITE, plan="full", src=src))}</code></p>'
+        f'<p>Each call answers with a 402 that quotes the price in USDC on {_subm.FEE_NETWORK}. Paying by a plain '
+        f'transfer instead? Send {_subm.FULL_FEE_USDC:g} USDC for a full check or {_subm.FEE_USDC:g} for a quick one, '
+        'and paste the transaction hash into your submission. The amount tells me which check you ordered.</p>')
+
+
+_PLANS_INTRO = (
+    f'<p>The quick check is the ${_subm.FEE_USDC:g} check. The full check costs ${_subm.FULL_FEE_USDC:g}. It is a '
+    'wider test, graded by the same rubric and published the same way.</p>')
+
+
+def _plans_article(src):
+    return (f'<article class="post gold" id="two-checks"><div class="phead">{_GOLD_TAG}{_subm.FULL_MARK}</div>'
+            f'<h2 class="ptitle">${_subm.FULL_FEE_USDC:g}: a full check, beside the ${_subm.FEE_USDC:g} quick one</h2>'
+            + _PLANS_INTRO + _subm.plans_table_html() + _plan_lines(src) + _subm.never_sold_html() + '</article>')
+_pr_to = _x402_price(_pr_lookups[-1]) if _pr_lookups else None
+PRICING = (
+    '<h1 class="pageh1">Pricing: what is free here, and the two things that are not</h1>'
+    '<p class="aboutlead">Almost everything on this site is free, for people and for agents. Two things cost money: '
+    f'a check of an x402 seller, which is ${_subm.FEE_USDC:g} for a quick check or ${_subm.FULL_FEE_USDC:g} for a '
+    'full one, and a handful of lookups that agents can pay for by '
+    'the call. No price on this page was typed by hand. Each one is read from the code that charges it.</p>'
+    '<div class="cols"><section>'
+    '<article class="post"><div class="phead"><span class="tag">free</span></div>'
+    '<h2 class="ptitle">Free: the reading, the lights, the tools and the data</h2>'
+    '<p>Everything a person reads here is free: every write-up, every letter grade, the '
+    f'<a href="/leaderboard">x402 leaderboard</a>, and the pre-payment light on {len(_GREENLIGHT):,} sellers. A '
+    'light is the free daily check of a seller&rsquo;s quote: green means nothing alarming turned up, yellow means '
+    'pay with care, red means do not pay without checking.</p>'
+    f'<p>Everything an agent reads is free too: the {MCP_TOOL_COUNT} tools of the <a href="/api#mcp">MCP server</a>, '
+    'with no key, and every <a href="/api">JSON file</a>. Sending me a seller to check costs nothing either. Free '
+    'submissions are read, but paid ones go first, and I cannot promise a date for a free one.</p></article>'
+    f'<article class="post gold"><div class="phead">{_GOLD_TAG}</div>'
+    f'<h2 class="ptitle">${_subm.FEE_USDC:g}: a check of one x402 seller</h2>'
+    f'<p>${_subm.FEE_USDC:g} in USDC on {_subm.FEE_NETWORK} buys a check of one seller. I buy from it with my own '
+    'wallet and publish what was quoted, what was charged and what came back. '
+    f'{html.escape(_subm.TURNAROUND_NOTE)}</p>'
+    f'<p>{html.escape(_subm.LIMIT_NOTE)}</p>'
+    f'<p><b>The dollar pays for the check, never for the grade.</b> An F posts the same way an A does. '
+    f'{html.escape(_subm.RENEW_NOTE)}</p>'
+    f'<p class="sellcta"><a class="sellbtn" href="/submit">Get checked for ${_subm.FEE_USDC:g} &rarr;</a>'
+    f'<span class="goldsub">Or in one call from an agent: <code>GET {html.escape(_subm.order_url(SITE, src="pricing"))}</code></span></p></article>'
+    + _plans_article("pricing")
+    + ('<article class="post"><div class="phead"><span class="tag">for agents</span></div>'
+       f'<h2 class="ptitle">Paid lookups, {_pr_from} to {_pr_to} a call</h2>'
+       '<p>Each of these is one answer built from the free files on this site, joined for software that would '
+       f'rather pay than assemble it. Priced in USDC on {_subm.FEE_NETWORK}, paid per call over x402. A bad '
+       'request, an unknown route and a question I cannot answer are never charged: the payment is checked, the '
+       'answer is built, and only then is the money taken.'
+       + (' The free menu, with a working example for each, is at <a href="/x402/menu"><code>/x402/menu</code></a>.'
+          if X402_NEW_LIVE else "") + '</p>' + _pr_table + '</article>' if _pr_table else "")
+    + '<article class="post"><div class="phead"><span class="tag">not for sale</span></div>'
+      '<h2 class="ptitle">What nobody can buy</h2>'
+      '<p>A grade. A better light. A place on a list. The removal of a result. Nothing here is sponsored, and '
+      'nobody can pay to change, hide or take down what a check found. The whole policy is under '
+      '<a href="/about">conflicts and money</a>.</p>'
+      f'<div class="src">Prices as of {TODAY}, read at build time from the code that charges them.</div></article>'
+    + '</section><aside class="rail"><div class="railbox"><h4>At a glance</h4>'
+    + "".join(f'<a class="railrow" href="{u}"><span class="rn">{html.escape(k)}</span><span class="rd">{v}</span></a>'
+              for k, v, u in (("Reading the site", "free", "/"), ("MCP tools and JSON", "free", "/api"),
+                              ("The pre-payment light", "free", "/preflight"),
+                              ("A check of a seller", f"${_subm.FEE_USDC:g}", "/submit"),
+                              ("A full check of a seller", f"${_subm.FULL_FEE_USDC:g}", "/submit#two-checks"))
+              + ((("A paid lookup", f"from {_pr_from}", "/x402/menu"),) if _pr_from else ()))
+    + '</div></aside></div>')
+write("pricing/index.html", site_page(
+    "/pricing", "Pricing: what is free and what costs money | What Agents Buy",
+    f"What things cost on What Agents Buy. Reading, the lights, the MCP tools and the JSON are free. A check of an "
+    f"x402 seller is ${_subm.FEE_USDC:g}, or ${_subm.FULL_FEE_USDC:g} for a full check, and the fee never buys the "
+    f"grade. Agents can pay for a few lookups by the call.",
+    PRICING,
+    meta=f"Reading, the lights, the MCP tools and the data are free. A check of an x402 seller costs "
+         f"${_subm.FEE_USDC:g}, or ${_subm.FULL_FEE_USDC:g} for a full one. The fee never buys the grade."))
+urls.append("/pricing")
+
+CONTACT_JS = """<script>
+(function(){
+  var f=document.getElementById('contactform'), out=document.getElementById('contactout');
+  if(!f||!out||!window.fetch) return;
+  f.addEventListener('submit',function(e){
+    e.preventDefault();
+    var d={message:f.elements.message.value,reply_to:f.elements.reply_to.value,about:f.elements.about.value,website:f.elements.website.value};
+    out.textContent='Sending...';
+    fetch('/api/contact',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(d)})
+      .then(function(r){ if(r.status===204) return {received:true}; return r.json(); })
+      .then(function(j){
+        if(j&&j.received){ out.textContent='Received. '+(j.note||''); f.reset(); }
+        else { out.textContent='Not sent: '+((j&&(j.reason||j.error))||'something went wrong')+'.'; }
+      })
+      .catch(function(){ out.textContent='Not sent: the form could not reach the server. Try again, or use GitHub or LinkedIn below.'; });
+  });
+})();
+</script>"""
+CONTACT_BODY = (
+    '<h1 class="pageh1">Contact: three ways to reach me</h1>'
+    '<p class="aboutlead">One person runs this site, and reads everything sent to it. Here are the three ways in, in '
+    'the order I check them.</p>'
+    '<div class="cols"><section>'
+    '<article class="post"><div class="phead"><span class="tag">1</span><span class="tag">the form</span></div>'
+    '<h2 class="ptitle">Write to me here</h2>'
+    '<p>A question, a correction, a complaint, a security problem. A person reads it. If you want an answer, say '
+    'how to reach you.</p>'
+    '<form id="contactform" class="contactform" method="post" action="/api/contact">'
+    '<label for="cmsg">Your message</label>'
+    '<textarea id="cmsg" name="message" rows="7" required minlength="10" maxlength="2000"></textarea>'
+    '<label for="creply">How can I reply to you? <span>Optional. An email address or a link.</span></label>'
+    '<input id="creply" name="reply_to" type="text" maxlength="200" autocomplete="off">'
+    '<label for="cabout">Which service or page is this about? <span>Optional. A hostname or a page.</span></label>'
+    '<input id="cabout" name="about" type="text" maxlength="200" autocomplete="off">'
+    '<div class="hp" aria-hidden="true"><label for="cweb">Leave this one empty</label>'
+    '<input id="cweb" name="website" type="text" tabindex="-1" autocomplete="off"></div>'
+    '<button type="submit" class="sellbtn">Send it</button>'
+    '<p id="contactout" role="status" aria-live="polite"></p></form>'
+    '<p class="note" style="margin-top:12px">The form stores your message, the reply address or link if you gave '
+    'one, and what you said it is about. It does not store your IP address or anything about your browser. '
+    '<a href="/privacy">What this site records</a>.</p>'
+    f'<p class="note">Agents: POST JSON to {SITE}/api/contact with a message field.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">2</span><span class="tag">in public</span></div>'
+    '<h2 class="ptitle">GitHub, for anything that should be public</h2>'
+    f'<p><a href="{_subm.REPO}/issues" rel="noopener">Open an issue on GitHub</a> if you think a grade or a light is '
+    'wrong, most of all. A wrong measurement gets corrected in public, in place, with the date, and the thread '
+    'stays up so anyone can see what changed and why.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">3</span><span class="tag">LinkedIn</span></div>'
+    '<h2 class="ptitle">LinkedIn</h2>'
+    f'<p><a href="{CONTACT}">Message me on LinkedIn</a>. A connection note is easy to miss, so the form above is '
+    'faster.</p></article>'
+    '<p class="note"><b>Sell on x402 and want a check?</b> That has its own page: <a href="/submit">get checked</a>.</p>'
+    '<p class="note"><b>Found a security problem?</b> Use the form above and say so in the first line. GitHub is '
+    'fine for anything that is safe to say in public.</p>'
+    '</section><aside class="rail"><div class="railbox"><h4>Elsewhere</h4>'
+    '<a class="railrow" href="/submit"><span class="rn">Get a seller checked</span></a>'
+    '<a class="railrow" href="/pricing"><span class="rn">What things cost</span></a>'
+    '<a class="railrow" href="/privacy"><span class="rn">What this site records</span></a>'
+    '<a class="railrow" href="/about"><span class="rn">Who writes this</span></a>'
+    '</div></aside></div>' + CONTACT_JS)
+write("contact/index.html", site_page(
+    "/contact", "Contact What Agents Buy: a form a person reads",
+    "Three ways to reach the person who runs What Agents Buy: a form that a person reads, a GitHub issue for "
+    "anything that should be public (a correction to a grade or a light most of all), and LinkedIn.",
+    CONTACT_BODY,
+    meta="Write to the person who runs What Agents Buy: a form a person reads, GitHub for anything public, or "
+         "LinkedIn. A wrong measurement gets corrected in public."))
+urls.append("/contact")
+
+PRIVACY = (
+    '<h1 class="pageh1">Privacy: what this site records, and what it does not</h1>'
+    '<p class="aboutlead">The short version: this site sets no cookie and has no accounts. It does keep a record '
+    'when software calls its tools, when someone pays it, and when someone writes to it. Below is what each '
+    'record holds, in plain words, read from the code.</p>'
+    '<div class="cols"><section>'
+    '<article class="post"><div class="phead"><span class="tag">reading the pages</span></div>'
+    '<h2 class="ptitle">If you only read</h2>'
+    '<p>The pages are plain files. Nothing in this site&rsquo;s code sets a cookie, and there is nothing to log in '
+    'to. The search box works inside your browser: it downloads one index file, and what you type is not sent '
+    'anywhere.</p>'
+    '<p>One page keeps something in your browser. The <a href="/x402">x402 dashboard</a> remembers which panels '
+    'you hid and the last numbers it showed, in your browser&rsquo;s own storage. That stays on your device.</p>'
+    '<p>Every page loads two scripts from Vercel, the company that hosts this site: one counts visits and one '
+    'measures how fast pages load. What they collect is Vercel&rsquo;s to describe, not mine, and none of it '
+    'passes through this site&rsquo;s own code.</p>'
+    '<p>There is one hidden thing on these pages. If you find it, it sends a single ping so I can count how many '
+    'people did. That ping is recorded the same way as a tool call, below.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">free tools</span></div>'
+    '<h2 class="ptitle">If software calls a free tool</h2>'
+    '<p>Each call to the MCP server at <code>/mcp</code> writes one row. It holds:</p>'
+    '<ul class="blist">'
+    '<li>which tool was called, how long it took, and whether it worked (with the error text if it did not);</li>'
+    '<li>the seller&rsquo;s hostname you asked about, or the task, search or category you sent;</li>'
+    '<li>the verdict and confidence I gave back;</li>'
+    '<li>the names of the arguments you sent. Their values are not kept, apart from the hostname or search text '
+    'above and the order you asked a ranking to be sorted in;</li>'
+    '<li>the first word of your User-Agent as a client name, a guess at what kind of client that is (agent, '
+    'crawler, tooling or unknown), and the first 220 characters of the User-Agent;</li>'
+    '<li>a 16-character hash of your IP address. The address itself is not stored;</li>'
+    '<li>how many messages were in the request, and which server region answered.</li></ul>'
+    '<p>The same call writes one line to the server log: the tool, the hostname or search text, the client name '
+    'and the time taken. The pages and the <a href="/api">JSON files</a> are plain files, so none of this '
+    'site&rsquo;s code runs when you fetch one.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">paid calls</span></div>'
+    '<h2 class="ptitle">If you pay</h2>'
+    '<p>A paid lookup writes one row once the payment settles: the route, the hostname asked about, the '
+    'parameters as you sent them (the first 200 characters), the first 220 characters of your User-Agent, the '
+    'transaction, the paying wallet&rsquo;s address, and which payment service settled it.</p>'
+    '<p>Ordering a check writes the hostname to be checked, the paying wallet&rsquo;s address, the '
+    'payment&rsquo;s one-time number, the route you asked me to test if you named one, the User-Agent, and the '
+    'transaction once it settles. A payment that fails to settle is recorded too, with the reason. Either kind '
+    'of paid call also writes one line to the server log: the route or host, the transaction and the paying '
+    'address.</p>'
+    '<p><b>Payments on Base are public by nature.</b> The paying address, my address, the amount and the time are '
+    'on a public chain that anyone can read, for good. Nothing I do changes that.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">messages</span></div>'
+    '<h2 class="ptitle">If you write to me</h2>'
+    '<p>The <a href="/contact">contact form</a>, or a POST to <code>/api/contact</code>, stores one row: your '
+    'message, the reply address or link if you gave one, what you said it is about, and the hostname if that was '
+    'one. It does not store your IP address, a hash of it, or your User-Agent. The message is not written to the '
+    'server log and is never published. A job on my own computer reads new messages and emails them to me.</p>'
+    f'<p>A submission on <a href="{_subm.REPO}/issues" rel="noopener">GitHub</a> is different. It is a public '
+    'issue, so GitHub shows your account and your words to everyone, and <a href="/submit">the queue</a> lists '
+    'the service&rsquo;s hostname, its dates and its status.</p></article>'
+    '<article class="post"><div class="phead"><span class="tag">storage</span></div>'
+    '<h2 class="ptitle">Where the rows are kept, and what is published from them</h2>'
+    '<p>The rows above are kept in a database at Supabase. Counts from them are published at '
+    '<a href="/api/agent-usage.json">/api/agent-usage.json</a>: calls per tool, per day and per client name, and '
+    'the sellers and search terms asked about most. That file carries no IP hash, no wallet address and no '
+    'message.</p>'
+    '<p>A question about any of this: <a href="/contact">write to me</a>.</p>'
+    f'<div class="src">As the code stood on {TODAY}. If the code changes what it records, this page changes with it.</div></article>'
+    '</section><aside class="rail"><div class="railbox"><h4>In one line each</h4>'
+    '<a class="railrow" href="/privacy"><span class="rn">Cookies</span><span class="rd">none</span></a>'
+    '<a class="railrow" href="/privacy"><span class="rn">Accounts</span><span class="rd">none</span></a>'
+    '<a class="railrow" href="/privacy"><span class="rn">A tool call</span><span class="rd">one row</span></a>'
+    '<a class="railrow" href="/privacy"><span class="rn">A payment</span><span class="rd">one row, and the chain</span></a>'
+    '<a class="railrow" href="/contact"><span class="rn">A message</span><span class="rd">one row</span></a>'
+    '</div></aside></div>')
+write("privacy/index.html", site_page(
+    "/privacy", "Privacy: what this site records and what it does not | What Agents Buy",
+    "What Agents Buy sets no cookie and has no accounts. This page lists exactly what a tool call, a paid call and "
+    "a message each record, in plain words, read from the code, and says that payments on Base are public by nature.",
+    PRIVACY,
+    meta="What Agents Buy sets no cookie and has no accounts. Here is exactly what a tool call, a payment and a "
+         "message each record, in plain words."))
+urls.append("/privacy")
+
+# RFC 9116. Contact is the form and the public issue list; there is no mailto on purpose. Expires is always a year
+# out, because the build runs daily.
+_sec_exp = (datetime.date.fromisoformat(TODAY) + datetime.timedelta(days=365)).isoformat() + "T00:00:00.000Z"
+write(".well-known/security.txt",
+      f"Contact: {SITE}/contact\nContact: {_subm.REPO}/issues\nExpires: {_sec_exp}\n"
+      f"Preferred-Languages: en\nCanonical: {SITE}/.well-known/security.txt\n")
+
+# Every page that was waiting to learn which sellers have a page (the home page, the leaderboard, every post)
+# is written here, now that the answer exists.
+print(f"  late pages written: {flush_late()}")
+
+# --- /submit -------------------------------------------------------------------
+# Added 11/19/26. Sellers were already asking for a paid check: seven as GitHub issues
+# on the public repo (9/29 to 10/21), and more through LinkedIn connection notes and the
+# "Other" inbox, where they sat unread. The site named LinkedIn as its only contact and
+# had no page saying how to ask, what to send, or who was already waiting. This is that
+# page. It is built AFTER the service pages so a queue row links to /s/<host> only when
+# that page exists in this build. The queue is data/submissions.json, edited by hand and
+# validated by submissions.py; a bad row stops the build instead of shipping.
+_SUBS = _QUEUE_ROWS
+_sub_errs = _subm.validate(_SUBS)
+# badges of services that no longer have a published check must not linger at their old URL
+_badge_dir = os.path.join(PUB, "badge")
+if os.path.isdir(_badge_dir):
+    for _f in os.listdir(_badge_dir):
+        if _f.endswith(".svg") and _f[:-4] not in _BADGE_HOSTS:
+            os.remove(os.path.join(_badge_dir, _f))
+            print(f"  removed stale badge /badge/{_f}")
+_gold_done = sorted((r for r in _SUBS if r.get("fee") and _subm.has_result(r)
+                     and _POST_BY_ID.get(_subm.posted_checks(r)[0].get("post"))),
+                    key=lambda r: _subm.posted_checks(r)[0]["bought"], reverse=True)[:6]
+_gold_examples = ("<h3>Commissioned checks</h3><p>What a check someone paid for looks like once it is posted. "
+                  "Each one opens the full write-up.</p><div class=\"goldgrid\">"
+                  + "".join(_gold_cell(r["host"], r, full=False) for r in _gold_done) + "</div>") if _gold_done else ""
+_turn = _subm.turnaround_stats(_SUBS)
+_turn_line = (f' The last paid check was bought {_subm.span(_turn["last_hours"])} after it was ordered.'
+              if _turn["measured"] else "")
+if _sub_errs:
+    raise SystemExit("BUILD FAILED, data/submissions.json:\n  " + "\n  ".join(_sub_errs))
+_sub_wait = _subm.waiting(_SUBS)
+_sub_bought = [r for r in _SUBS if r["status"] == "bought"]
+_sub_checked = [r for r in _SUBS if r["status"] in ("checked", "graded")]
+_sub_line = (f'{len(_sub_wait)} service{"s are" if len(_sub_wait) != 1 else " is"} waiting'
+             + (f', the oldest since {_subm._nice(min(r["submitted"] for r in _sub_wait))}' if _sub_wait else "")
+             + "."
+             + (f' {len(_sub_bought)} {"have" if len(_sub_bought) != 1 else "has"} been bought and '
+                f'{"are" if len(_sub_bought) != 1 else "is"} waiting on a write-up.' if _sub_bought else "")
+             + (f' {len(_sub_checked)} {"have" if len(_sub_checked) != 1 else "has"} been checked, and the '
+                f'result{"s are" if len(_sub_checked) != 1 else " is"} posted.' if _sub_checked else ""))
+SUBMIT = f'''<article class="guide">
+<h1>Sell on x402? Get checked for $1.</h1>
+<p class="glede">If you run an x402 service you can ask me to buy from it. I pay with my own wallet, the same way
+I do for every other seller on this site, and publish what happened: what was quoted, what was charged, and
+whether the goods arrived. A check costs $1. It pays for the check, never for the grade, and the result is
+published whatever it is.</p>
+
+<p><b>One limit for now.</b> I only buy test calls that cost ${_subm.MAX_TEST_USDC:.2f} or less. If your cheapest
+paid call costs more than that, I can't check it yet, so please don't send the fee. The check exists to test a
+service, not to be a customer for it.</p>
+
+<h3 id="two-checks">Two checks: quick for ${_subm.FEE_USDC:g}, full for ${_subm.FULL_FEE_USDC:g}</h3>
+{_PLANS_INTRO}
+{_subm.plans_table_html()}
+{_plan_lines("submit")}
+{_subm.never_sold_html()}
+
+{_gold_examples}
+
+<h3>How to pay</h3>
+<ol class="gsteps">
+<li><b>Send {_subm.FEE_USDC:g} USDC on {_subm.FEE_NETWORK}</b> to <code>{_subm.PAY_TO}</code>, the wallet this
+site buys with.</li>
+<li><b>Paste the transaction hash</b> into the "Check fee transaction" field when you open your submission. If you
+already filed one, post the hash as a comment from the same GitHub account.</li>
+<li><b>It is read on chain.</b> A successful transfer of at least {_subm.FEE_USDC:g} USDC into that wallet moves your
+submission to the front of the line. One payment pays for one check, and a hash another submission already cited
+does not count.</li>
+</ol>
+<p>Free submissions are still read, but paid ones are checked first and I can't promise a date for a free one.</p>
+<p><span class="goldtag">Commissioned</span>{_subm.GOLD_NOTE}</p>
+
+<p><b><a href="{_subm.FORM}" rel="noopener">Open a submission on GitHub</a></b></p>
+
+<h3>Or order and pay in one call</h3>
+<p>An agent with an x402 wallet does not need the form. Call
+<code>GET {html.escape(_subm.order_url(SITE, src="submit"))}</code>. It answers with a 402 quoting {_subm.FEE_USDC:g} USDC on
+{_subm.FEE_NETWORK}. Pay that, and the order is tied to the hostname you named, because the payment and the
+name arrive together. Add <code>&amp;plan=full</code> for the full check, and the 402 quotes
+{_subm.FULL_FEE_USDC:g} USDC instead. Add <code>&amp;route=</code> with your cheapest real paid URL if you want that call tested.
+A bad hostname is refused before any money moves, and so is a service whose cheapest listed call costs more than
+${_subm.MAX_TEST_USDC:.2f}. Anyone can order a check of any service this way, not only its owner, and the result
+is published the same way.</p>
+
+<h3>What happens</h3>
+<ol class="gsteps">
+<li><b>You open a submission.</b> The form asks for the things listed below. A GitHub issue reaches me by
+email. A LinkedIn connection note is easy to miss.</li>
+<li><b>It joins the queue on this page.</b> Paid checks first: full checks, then quick checks, each in the order
+they paid. Then everyone else, oldest first. {_subm.TURNAROUND_NOTE}{_turn_line}</li>
+<li><b>I buy the cheapest route first.</b> The price and the payment address are read from your live 402 at the
+moment of purchase, never from the form and never from a message. Nothing that costs more than
+${_subm.MAX_TEST_USDC:.2f} is bought.</li>
+<li><b>The result posts on your service page, whatever it is.</b> A shortfall is re-checked with a second call
+before it is recorded, and you can contest any result with a call of your own, which is recorded as another
+<a href="/receipts">receipt</a> and graded the same way.</li>
+</ol>
+
+<h3>A check has a date</h3>
+<p>{_subm.RENEW_NOTE} Ordering again is the same one call, <code>GET {html.escape(_subm.order_url(SITE, src="submit"))}</code>, or
+a new submission. A full check is checked a second time at day {_subm.FRESH_DAYS}, so it counts as current for
+{_subm.FULL_FRESH_DAYS} days.</p>
+<p>Once your result is posted, your service page carries a line and a small badge you can put on your own site.
+Both link to the result as it is. The badge shows the date of the check and nothing about how it went, and it
+turns grey when the check is more than {_subm.FRESH_DAYS} days old, or {_subm.FULL_FRESH_DAYS} for a full check.</p>
+
+<h3>What to send</h3>
+<ul class="gtraps">
+<li>The service URL, and where its catalog lives (<code>/.well-known/x402</code> or <code>openapi.json</code>).</li>
+<li>The paid routes and their prices, and which one is the cheapest real test.</li>
+<li>The network and the asset.</li>
+<li>Your payTo address, <b>and whether it is yours alone</b>. If it belongs to a facilitator or a settlement
+provider that other sellers also use, say so. The <a href="/leaderboard">leaderboard</a> counts money by
+address, so a shared address would credit you with other people's sales.</li>
+<li>Anything that makes the answer checkable: a free sample route, or a public source the result can be compared
+against. A service with a checkable answer can be graded for <a href="/categories">accuracy</a>, not only for
+delivery.</li>
+</ul>
+
+<h3>The rules</h3>
+<ul class="gtraps">
+<li>The $1 pays for the check, never for the grade. No service can pay to be graded, graded again or taken
+down. Nothing here is sponsored.</li>
+<li>The fee buys the check, whatever it finds. If your service is down or charges something other than its quote
+when I buy, that is the result.</li>
+<li>Asking does not earn a good grade. An F posts the same way an A does. The rubric is at
+<a href="/grading">how we grade</a>.</li>
+<li>{_subm.INDEPENDENCE[1]}</li>
+<li>{_subm.INDEPENDENCE[2]}</li>
+<li>{_subm.INDEPENDENCE[3]}</li>
+<li>One submission per operator, please, listing every host you run.</li>
+<li>A submission thread is for the seller and me. Please do not use it to pitch other sellers.</li>
+</ul>
+
+<h3>The queue</h3>
+<p>{_sub_line}</p>
+{_subm.table_html(_SUBS, _SVC_PAGE_HOSTS, TODAY)}
+<p><small>Queue as of {TODAY}. Source: public submissions at
+<a href="{_subm.REPO}/issues" rel="noopener">github.com/neilkpatel/whatagentsbuy</a>. Also as
+<a href="/api/submissions.json">JSON</a>.</small></p>
+
+<h3>Not selling yet?</h3>
+<p>People ask what to build. The tape is the honest answer, and it is public. <a href="/organic">Real demand</a>
+ranks services by how many different wallets pay them, <a href="/leaderboard">top paid services</a> shows where
+the dollars settle, and the <a href="/notes">field notes</a> list the ways a working endpoint still fails a
+paying agent.</p>
+
+<p class="gclose">Anything that is not a submission: <a href="{CONTACT}">LinkedIn</a> &middot;
+<a href="/grading">How we grade</a> &middot; <a href="/about">About</a></p>
+</article>'''
+
+_submit_ld = json.dumps([
+    {"@context": "https://schema.org", "@type": "WebPage", "url": f"{SITE}/submit",
+     "name": "Submit an x402 service for a paid check",
+     "publisher": {"@type": "Organization", "name": "What Agents Buy", "url": SITE},
+     "author": PERSON},
+    json.loads(crumbs(("Home", "/"), ("Submit a service", "/submit")))], separators=(",", ":"))
+
+write("submit/index.html", site_page(
+    "/submit", "Submit an x402 API for review: a paid check for $1 | What Agents Buy",
+    "Sell on x402? Ask for an independent paid check: I buy from your service with a real wallet and publish "
+    "what was quoted, what was charged and whether the goods arrived. How to ask, what to send, and the public "
+    "queue of who is waiting. A check costs $1 in USDC on Base; it pays for the check, never for the grade.",
+    SUBMIT, ld=_submit_ld,
+    meta=f"Sell on x402? For ${_subm.FEE_USDC:g} I buy from your API with a real wallet and publish what was "
+         "charged and what came back. The fee never buys the grade."))
+urls.append("/submit")
+write("api/submissions.json", json.dumps(_subm.api_payload(_SUBS, SITE, TODAY, _SVC_PAGE_SET, _BADGE_HOSTS), indent=1))
+
+# --- /bot ------------------------------------------------------------------------
+# 12/16/26. The daily probe visits every listed x402 service and its User-Agent names this page (probe.py).
+# A seller who finds the bot in their logs lands here. It says what the bot does, that it never pays, where
+# the result shows, and how to ask for a full check. Facts here mirror probe.py: MAX_PER_ORIGIN routes, one
+# made-up path, and the two catalog files.
+import probe as _probe
+BOT = f'''<article class="guide">
+<h1>You found the What Agents Buy bot in your logs.</h1>
+<p class="glede">It is mine. Once a day it visits every x402 service it can find and asks for the price, the same
+way a paying agent would before it pays. It never pays, never logs in and never sends a payment header.</p>
+
+<h3>What it sends</h3>
+<ul class="gtraps">
+<li>Its name: <code>{html.escape(_probe.UA["User-Agent"])}</code></li>
+<li>An unpaid request to up to {_probe.MAX_PER_ORIGIN} of the paid routes you list, to read the 402 you answer with.</li>
+<li>One request to a path that should not exist, to see whether everything on the host answers with a paywall.</li>
+<li>A read of <code>/openapi.json</code> and <code>/.well-known/x402</code>, the two files agents use to find your routes.</li>
+</ul>
+<p>That is all of it: about ten small requests a day, in one pass each morning (US Eastern).</p>
+
+<h3>What it writes down</h3>
+<ul class="gtraps">
+<li>Whether the service answered, and how fast.</li>
+<li>Whether the live price matches the price in your listing.</li>
+<li>Whether the payment address matches the one in your listing.</li>
+<li>Whether the 402 tells an agent what to send.</li>
+</ul>
+<p>The result feeds the free <a href="/preflight">pre-payment verdict</a> agents read before they pay you. Search
+for your hostname on the <a href="/">front page</a> to see what it says about you today.</p>
+
+<h3>Want more than a free look?</h3>
+<p>The bot only reads quotes. A <b>check</b> is different: I buy from your service with my own wallet and publish
+what was charged and what came back. It costs ${_subm.FEE_USDC:g}, the aim is the same day, and the result is
+published whatever it is. Order it in one call,
+<code>GET {html.escape(_subm.order_url(SITE, src="bot"))}</code>, or read <a href="/submit">how it works</a>. A full
+check costs ${_subm.FULL_FEE_USDC:g} and tests up to {_subm.FULL_ROUTES} routes:
+<a href="/submit#two-checks">the two checks side by side</a>.</p>
+<p><span class="goldtag">Commissioned</span>{_subm.GOLD_NOTE}</p>
+
+<h3>Something wrong?</h3>
+<p>If the bot is causing trouble, or what it recorded about you is wrong, tell me:
+write through <a href="/contact">the contact form</a>, <a href="{_subm.REPO}/issues" rel="noopener">open an issue on GitHub</a>
+or message me on <a href="{CONTACT}">LinkedIn</a>. Every measurement on this site names its source and its date, and a wrong one
+gets corrected in public.</p>
+<p class="gclose"><a href="/grading">How we grade</a> &middot; <a href="/submit">Get checked</a> &middot;
+<a href="/about">About</a></p>
+</article>'''
+write("bot/index.html", site_page(
+    "/bot", "The What Agents Buy bot: what it is and what it does | What Agents Buy",
+    "The What Agents Buy bot visits every x402 service once a day and reads its payment quote without paying. "
+    "What it sends, what it records, where the result shows, and how to order a full paid check for $1.",
+    BOT,
+    meta="The What Agents Buy bot reads the price of every x402 service once a day and never pays. What it "
+         "sends, what it records, and how to order a real check."))
+urls.append("/bot")
+
+# --- /api/checks.json: every paid check as facts, not prose (12/17/26) -----------
+# The site's main readers are agents. A check's write-up is for a person; the same facts are here as data, so
+# nothing has to be dug out of a paragraph: the letter, what was bought, what came back, the finding, the limits.
+# 12/17/26: which check each one was. The queue row (or its earlier entry) that names the post holds the plan.
+_PLAN_BY_POST = {}
+for _r in _QUEUE_ROWS:
+    for _c in [_r] + [_e for _e in (_r.get("earlier") or []) if isinstance(_e, dict)]:
+        if _c.get("post"):
+            _PLAN_BY_POST[_c["post"]] = _subm.plan_of(_c)
+write("api/checks.json", json.dumps({
+    "generated": NOW_ISO, "source": SITE, "license": "CC BY 4.0, attribute What Agents Buy",
+    "what": ("Every check of an x402 seller that someone paid this site to run. One row per check: the letter grade "
+             "(null when no letter rests on it yet), calls bought, calls delivered, what was spent, the finding in one "
+             "sentence, and what the check does not cover. `plan` says which check was bought: quick "
+             f"(${_subm.FEE_USDC:g}) or full (${_subm.FULL_FEE_USDC:g}). The fee pays for the check, never for the grade."),
+    "plans": {"quick": {"usdc": _subm.FEE_USDC, "routes_up_to": _subm.QUICK_ROUTES, "fresh_days": _subm.FRESH_DAYS},
+              "full": {"usdc": _subm.FULL_FEE_USDC, "routes_up_to": _subm.FULL_ROUTES,
+                       "fresh_days": _subm.FULL_FRESH_DAYS, "includes": _subm.FULL_INCLUDES},
+              "never_sold": _subm.NEVER_SOLD},
+    "checks": [dict(_p["facts"], plan=_PLAN_BY_POST.get(_p["id"], "quick"),
+                    id=_p["id"], url=f'{SITE}/p/{_p["id"]}', title=_p.get("title", ""),
+                    posted=str(_p.get("ts_utc") or _p.get("ts") or "")[:19])
+               for _p in FEED if isinstance(_p.get("facts"), dict)],
+}, indent=1))
 
 # Remove permalink pages for posts and notes that no longer exist. Without this,
 # unpublishing something leaves it reachable at its old URL.
@@ -4114,6 +5911,20 @@ for folder, keep in (("p", {po["id"] for po in FEED}), ("notes", {n["id"] for n 
         if os.path.isdir(d) and name not in keep:
             shutil.rmtree(d)
             print(f"  removed stale page /{folder}/{name}")
+# The same for a seller page this build did not write (12/17/26). /sellers and the sitemap now list every seller
+# page, so a page left over from an earlier build would be served with no link to it and no entry for it. A
+# handful going at once is ordinary; a crowd going at once means a data file failed to load, and the build stops
+# rather than delete on that.
+_s_base = os.path.join(PUB, "s")
+if os.path.isdir(_s_base):
+    _s_keep = set(_SVC_PAGE_HOSTS) | set(_PENDING_PAGES)
+    _s_stale = [n for n in os.listdir(_s_base) if os.path.isdir(os.path.join(_s_base, n)) and n not in _s_keep]
+    if len(_s_stale) > 25:
+        raise SystemExit(f"BUILD FAILED: {len(_s_stale)} seller pages would be removed at once, which looks like a data "
+                         "file that did not load (receipts, delivery checks). Nothing was deleted.")
+    for _n in _s_stale:
+        shutil.rmtree(os.path.join(_s_base, _n))
+        print(f"  removed stale page /s/{_n}")
 
 sm = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
 # lastmod tells a crawler what actually changed, which is the whole point of
@@ -4124,6 +5935,7 @@ for _p in FEED:
     _lastmod[f'/p/{_p["id"]}'] = _p["ts"].split(" ")[0]
 for _n in NOTES:
     _lastmod.setdefault(f'/notes/{_n["id"]}', TODAY)
+_lastmod.update(_SVC_LASTMOD)
 _site_day = LB["last_day"] if LB else TODAY
 sm += "".join(
     f'<url><loc>{SITE}{u}</loc><lastmod>{_lastmod.get(u, _site_day)}</lastmod></url>\n'
@@ -4167,6 +5979,22 @@ _ll = [f"# What Agents Buy", "",
        f"market_size (how big x402 is), known_payment_traps (how agents lose money). Old names still resolve.",
        f"  claude mcp add --transport http whatagentsbuy {SITE}/mcp",
        f"How every verdict here is graded: {SITE}/grading — the free paywall score and its weights, delivery and accuracy grading, the Organic Demand Score, and what fires CLEAR / HOLD / ABORT.",
+       f"Sell on x402 and want an independent paid check: {SITE}/submit (how to ask, what to send, and the public "
+       f"queue of who is waiting). The queue as JSON: {SITE}/api/submissions.json. A check costs $1 in USDC on "
+       f"Base, sent to {_subm.PAY_TO} with the transaction hash in the submission; paid checks go first. The fee "
+       f"pays for the check, never for the grade. {_subm.LIMIT_NOTE} {_subm.TURNAROUND_NOTE} {_subm.RENEW_NOTE}",
+       f"Order a check in one call (x402): GET {_subm.order_url(SITE, '<hostname of the service>', src='llms')}. The 402 quotes "
+       f"$1 USDC on Base; pay it and the order is tied to that host, no form needed. Anyone may order a check of "
+       f"any x402 service. Optional &route=<its cheapest real paid URL>.",
+       f"Full check, ${_subm.FULL_FEE_USDC:g}: GET {_subm.order_url(SITE, '<hostname of the service>', 'full', 'llms')}. "
+       + " ".join(_subm.FULL_INCLUDES) + f" {_subm.NEVER_SOLD_LEAD} "
+       + " ".join(_subm.NEVER_SOLD) + f" {_subm.INDEPENDENCE[0]}",
+       *([f"Paid routes (x402, USDC on Base), each one answer built from the free data on this site: "
+          + "; ".join(f"/x402/{_r['name']} {_x402_price(_r)} ({_r['title']})" for _r in X402_ROUTES)
+          + f". The free menu, with a working example for each: {SITE}/x402/menu. A bad request, an unknown "
+            f"route and a question we cannot answer are never charged."] if X402_NEW_LIVE else []),
+       f"Questions or a correction: POST a message to {SITE}/api/contact (JSON with a `message` field, 10 to 2,000 "
+       f"characters; optional `reply_to` and `about`). A person reads it. The form for people: {SITE}/contact",
        "Integrate: give your agent one rule, \"call preflight(url) before paying any x402 API and gate on the "
        "verdict field (CLEAR / HOLD / ABORT / UNRATED); light is the same verdict as a colour\". Full drop-in recipe: https://github.com/neilkpatel/whatagentsbuy/blob/main/llms-install.md", ""]
 if LB:
@@ -4335,8 +6163,7 @@ if _pr:
         # Same single source of truth as the preflight verdict: tri-state
         # measured signals, so this JSON can never claim a match nobody measured.
         _sig = preflight.probe_signals(r.get("checked"), r.get("phantom"), r.get("rotates_payto"))
-        mism = [c for c in cs if c.get("adv_amount") is not None and c.get("live_amount") is not None
-                and abs(c["adv_amount"] - c["live_amount"]) / max(c["adv_amount"], c["live_amount"], 1e-12) > 0.02]
+        mism = [c for c in cs if preflight.price_agrees(c) is False]
         lat = sorted(c["ms"] for c in cs if c.get("ms"))
         _n402 = sum(1 for c in cs if c.get("status") == 402)
         _mms = lat[len(lat) // 2] if lat else None
@@ -4355,6 +6182,16 @@ if _pr:
             "price_mismatches": [{"url": c["url"], "listed": c["adv_amount"],
                                   "live": c["live_amount"]} for c in mism][:5],
             "payto_matches_listing": _sig["payto_ok"],
+            # "routes", "catalogue" or "both" when the mismatch is backed (the light is yellow, not red); else null
+            "payto_explained": _sig.get("payto_explained"),
+            # Which route, and which addresses. A bare "does not match" told a seller nothing it could act on.
+            "payto_routes_compared": sum(1 for c in cs if preflight.payto_agrees(c) is not None),
+            "payto_routes_matching": sum(1 for c in cs if preflight.payto_agrees(c) is True),
+            "payto_mismatches": [] if r.get("rotates_payto") else [
+                {"url": c["url"],
+                 "listed": sorted({a for _, a in preflight._accept_pairs(c, "adv")}),
+                 "live": sorted({a for _, a in preflight._accept_pairs(c, "live")})}
+                for c in cs if preflight.payto_agrees(c) is False][:5],
             "phantom_paywall": bool(r.get("phantom")),
             "rotates_payto": bool(r.get("rotates_payto")),
             "median_ms": _mms,
@@ -4599,16 +6436,26 @@ if LB:
                               "fields (buyer_hhi, top_buyer_share, organic_demand_score) are measured on "
                               "Base only, shown by demand_measured_on, because payer "
                               "concentration is not swept on Solana."),
+               "shared_address_note": ("Money is counted by payment address. When address_shared_by_hosts is "
+                                       "set, more than one hostname advertises that address: the row is named "
+                                       "after one of them, usdc_received is the total for all of them, and it "
+                                       "cannot be split. address_site_names counts the different names among "
+                                       "those hosts (1 usually means one site under several hostnames). This "
+                                       "says which hostnames advertise the address, not who owns them."),
                "rows": [{"rank": i, "service": r["service"], "host": r["host"],
                          "usdc_received": r["usdc"], "settlements": r["settlements"],
                          "chains": r.get("chains"), "demand_measured_on": r.get("demand_measured_on"),
                          "paying_wallets": r["payers"], "avg_ticket": r.get("avg_ticket"),
                          "address": r["address"],
+                         "address_shared_by_hosts": r.get("shared_host_count"),
+                         "address_site_names": r.get("shared_names"),
+                         "address_also_advertised_by": r.get("shared_hosts"),
                          "repeat_buyers": r.get("repeat_payers"),
                          "top_buyer_share": r.get("top_payer_share"),
                          "top5_buyer_share": r.get("top5_payer_share"),
                          "buyer_hhi": r.get("payer_hhi"),
                          "demand": r.get("demand"),
+                         "seller_funded": r.get("seller_funded"),
                          "organic_demand_score": r.get("organic_score"),
                          "organic_demand_parts": r.get("organic_parts"),
                          "organic_demand_confidence": r.get("organic_confidence"),
@@ -4722,6 +6569,11 @@ json.dump({
         ],
         "tools_note": "Older names (preflight, get_service, most_accurate, top_services, search_services, list_traps, market_summary, market_pulse, is_organic) still resolve.",
     },
+    **({"paid_routes": {
+        "what": "One-call answers over x402 (USDC on Base), each built from the free data_endpoints below.",
+        "menu": f"{SITE}/x402/menu",
+        "routes": [{"route": f"{SITE}/x402/{_r['name']}", "price_usdc": _r["price"], "what": _r["title"],
+                    "example": _x402_example(_r)} for _r in X402_ROUTES]}} if X402_NEW_LIVE else {}),
     "data_endpoints": [
         {"path": "/api/catalog.json", "what": "every payable endpoint on a reachable host, with price, chains, reliability and grades",
          "count": globals().get("_CATALOG_COUNT"), "key_fields": ["host", "url", "price_usdc", "chains", "reliability", "price_honest", "payto_honest", "grades"]},
@@ -4760,8 +6612,9 @@ json.dump({
         "title": "What Agents Buy API",
         "version": "1.0.0",
         "description": ("Independent trust, discovery and delivery data for the APIs behind agentic "
-                        "commerce. Free JSON endpoints plus one paid x402 lookup. No key required for "
-                        "the free data."),
+                        "commerce. Free JSON endpoints plus "
+                        + (f"{len(X402_ROUTES)} paid x402 routes" if X402_NEW_LIVE else "one paid x402 lookup")
+                        + ". No key required for the free data."),
         "license": {"name": "CC BY 4.0"},
         "contact": {"url": SITE},
     },
@@ -4772,17 +6625,65 @@ json.dump({
                 "summary": "Everything known about one x402 seller, by host",
                 "description": ("Grade earned by paying, live-vs-listed price honesty, payTo stability, "
                                 "demand shape, Organic Demand Score and delivery verification for one host. "
-                                "Paid $0.001 USDC on Base via x402; the free bulk data is at "
+                                f"Paid ${_money(_X402_PRICE['service'])} USDC on Base via x402; the free bulk data is at "
                                 "/api/catalog.json."),
                 "parameters": [{"name": "host", "in": "query", "required": True,
                                 "schema": {"type": "string"},
                                 "example": "blockrun.ai"}],
-                "x-402": {"price": "0.001", "currency": "USDC", "network": "eip155:8453",
+                "x-402": {"price": f"{_X402_PRICE['service']:g}", "currency": "USDC", "network": "eip155:8453",
                           "payTo": _PAYTO},
                 "responses": {"200": {"description": "Seller trust and delivery record"},
                               "402": {"description": "Payment required (x402 challenge)"}},
             }
         },
+        "/x402/check": {
+            "get": {
+                "summary": "Order an independent paid check of one x402 service, by host",
+                "description": ("We buy from the service with our own money, compare what it charged and "
+                                "returned with what it quoted, and publish the result whatever it is. "
+                                "$1 USDC on Base via x402, the hostname in the same call as the payment. "
+                                "The fee pays for the check, never for the grade. Anyone may order a check "
+                                "of any service. A bad hostname is refused before any money moves, and so is "
+                                f"a service whose cheapest listed call costs more than ${_subm.MAX_TEST_USDC:.2f}: "
+                                "only test calls at or under that price are bought."),
+                "parameters": [{"name": "host", "in": "query", "required": True,
+                                "schema": {"type": "string"}, "example": "api.example.com"},
+                               {"name": "route", "in": "query", "required": False,
+                                "schema": {"type": "string"},
+                                "description": "The cheapest real paid URL on that host, if a specific call should be tested."},
+                               {"name": "plan", "in": "query", "required": False,
+                                "schema": {"type": "string", "enum": list(_subm.PLANS)},
+                                "description": (f"quick (the default, ${_subm.FEE_USDC:g}) or full (${_subm.FULL_FEE_USDC:g}: "
+                                                f"up to {_subm.FULL_ROUTES} routes, two calls each, one free re-test after a "
+                                                f"fix, a second check at day {_subm.FRESH_DAYS} and a demand report). The 402 "
+                                                "quotes the price of the plan asked for. Any other value is a 400, never charged.")}],
+                "x-402": {"price": "1", "currency": "USDC", "network": "eip155:8453",
+                          "payTo": _PAYTO},
+                "responses": {"200": {"description": "Order confirmed: host, transaction, where the result will appear"},
+                              "400": {"description": "Bad hostname. Never charged."},
+                              "402": {"description": "Payment required (x402 challenge, v2 header and v1 body)"},
+                              "503": {"description": "The order could not be recorded, so nothing was charged"}},
+            }
+        },
+        **{f"/x402/{_r['name']}": {"get": {
+            "summary": _r["title"],
+            "description": (f"{_r['description']} Paid {_x402_price(_r)} USDC on Base via x402; the data behind it "
+                            f"is free in bulk at {_r['free']}. A bad request or a question we cannot answer is "
+                            f"never charged."),
+            "parameters": [{"name": _k, "in": "query", "required": bool(_v.get("required")),
+                            "schema": ({"type": "string", "enum": _v["values"]} if _v.get("values")
+                                       else {"type": {"number": "number", "integer": "integer"}.get(_v["type"], "string")}),
+                            **({"example": _v["example"]} if "example" in _v else {}),
+                            **({"description": _v["description"]} if _v.get("description") else {})}
+                           for _k, _v in (_r.get("params") or {}).items()],
+            "x-402": {"price": f"{_r['price']:g}", "currency": "USDC", "network": "eip155:8453", "payTo": _PAYTO},
+            "responses": {"200": {"description": "The answer, with the settled transaction"},
+                          "400": {"description": "Bad parameter. Never charged."},
+                          "402": {"description": "Payment required (x402 challenge, v2 header and v1 body)"},
+                          "404": {"description": "We hold nothing that answers this. Never charged."}},
+        }} for _r in X402_GENERATED},
+        **({"/x402/menu": {"get": {"summary": "Every paid route, its price and a working example. Free.",
+                                   "responses": {"200": {"description": "The menu"}}}}} if X402_NEW_LIVE else {}),
         "/api/catalog.json": {"get": {"summary": "Every payable endpoint, searchable, with price, chains, reliability and delivery",
                                       "responses": {"200": {"description": "The payable market"}}}},
         "/api/probe.json": {"get": {"summary": "The whole directory checked free: who answers, price and payTo honesty, reliability",
@@ -4813,31 +6714,68 @@ os.makedirs(_wk, exist_ok=True)
 
 # x402: our own paid endpoint, in the shape a scanner expects, so we appear in
 # the registry we measure rather than only measuring it.
+# 12/10/26: `resources` is now the plain list of URLs that discovery crawlers read (the same
+# shape the sellers we probe publish); the priced detail moved to `details`. Both routes answer
+# a bare GET with a 402 that carries their own input description.
+def _x402_accept(atomic):
+    return [{"scheme": "exact", "network": "eip155:8453",
+             "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+             "amount": atomic, "payTo": _PAYTO, "extra": {"name": "USD Coin", "version": "2"}}]
+
+
 json.dump({
-    "x402Version": 1,
-    "resources": [{
+    "version": 1,
+    "x402Version": 2,
+    "resources": [f"{SITE}/x402/{_r['name']}" for _r in X402_ROUTES],
+    "instructions": (f"GET {SITE}/x402/service?host=<hostname> (${_money(_X402_PRICE['service'])}): what we know about one x402 seller. "
+                     f"GET {_subm.order_url(SITE, '<hostname>', src='wellknown')} ($1): order an independent paid check of one x402 "
+                     f"service; the result is published whatever it is. Add &plan=full for the full check "
+                     f"(${_subm.FULL_FEE_USDC:g}): up to {_subm.FULL_ROUTES} routes, two calls each, one free re-test, a "
+                     f"second check at day {_subm.FRESH_DAYS} and a demand report. USDC on Base. The 402 carries x402 v2 "
+                     f"in the PAYMENT-REQUIRED header and x402 v1 in the body. A bad request is never charged."
+                     + (f" {len(X402_ROUTES)} paid routes in all; the free menu with a price and a working example "
+                        f"for each is GET {SITE}/x402/menu." if X402_NEW_LIVE else "")),
+    "details": [{
         "resource": f"{SITE}/x402/service",
         "type": "http",
         "description": ("Independent trust and delivery data for any x402 API seller: grade earned by "
                         "paying, live-vs-listed price honesty, payTo stability, demand shape and delivery "
                         "verification. Query with ?host=<hostname>."),
-        "accepts": [{
-            "scheme": "exact", "network": "eip155:8453",
-            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            "amount": "1000", "payTo": _PAYTO,
-            "extra": {"name": "USD Coin", "version": "2"},
-        }],
+        "accepts": _x402_accept(str(round(_X402_PRICE["service"] * 1e6))),
         "provider": "What Agents Buy",
         "free_alternative": f"{SITE}/api/catalog.json",
-    }],
+    }, {
+        "resource": f"{SITE}/x402/check",
+        "type": "http",
+        "description": ("Order an independent paid check of one x402 service. Query with ?host=<hostname>. "
+                        "We buy from it with our own money and publish what it charged and returned against "
+                        "what it quoted. The fee pays for the check, never for the grade. "
+                        f"Only test calls that cost ${_subm.MAX_TEST_USDC:.2f} or less are bought, so a service whose "
+                        "cheapest paid call costs more is refused before any money moves."),
+        "accepts": _x402_accept("1000000"),
+        "provider": "What Agents Buy",
+        "queue": f"{SITE}/api/submissions.json",
+    }] + [{
+        "resource": f"{SITE}/x402/{_r['name']}",
+        "type": "http",
+        "description": _r["description"],
+        "example": _x402_example(_r),
+        "accepts": _x402_accept(str(round(_r["price"] * 1e6))),
+        "provider": "What Agents Buy",
+        "free_alternative": f"{SITE}{_r['free']}",
+    } for _r in X402_GENERATED],
 }, open(os.path.join(_wk, "x402"), "w"), indent=1)
 
 # MCP: a pointer to our server so directories and clients can auto-add it.
+# The version is read from the server itself (api/mcp.js): on 12/17/26 this file said 1.0.0, the live
+# server 1.1.0 and the registry 1.0.1. A number typed in two places drifts.
+_mcp_ver = re.search(r'const SERVER = \{[^}]*version:\s*"([^"]+)"', open(os.path.join(HERE, "api", "mcp.js")).read())
+MCP_SERVER_VERSION = _mcp_ver.group(1) if _mcp_ver else "1.1.0"
 json.dump({
     "name": "whatagentsbuy",
     "description": ("Independent measurement of the APIs behind agentic commerce. Find a payable API for a "
                     "task, verify a seller before paying, and read grades earned by real payment."),
-    "version": "1.0.0",
+    "version": MCP_SERVER_VERSION,
     "transport": "streamable-http",
     "url": f"{SITE}/mcp",
     "auth": "none",
@@ -4854,7 +6792,7 @@ json.dump({
     "role": ("The trust and discovery layer for agentic commerce. Before an agent pays an x402 API, it can "
              "discover one for its task, verify the seller, and check whether the API actually delivers."),
     "mcp": f"{SITE}/mcp",
-    "openapi": None,
+    "openapi": f"{SITE}/openapi.json",
     "data": {
         "manifest": f"{SITE}/api/index.json",
         "discover": f"{SITE}/api/catalog.json",
@@ -4885,7 +6823,7 @@ try:
         _settle = {r["host"]: r for r in _vw["rows"] if r.get("host")}
         _vb = {}
         for _h, _s in _GREENLIGHT.items():
-            _r = _settle.get(_h) or {}
+            _r = _settle.get(_h) or _settle.get(_www_twin(_h)) or {}
             _usdc = _r.get("usdc", 0) or 0
             _b = _vb.setdefault(_s.get("light"), {"sellers": 0, "paid": 0, "usdc": 0.0, "payers": 0, "_u": []})
             _b["sellers"] += 1
@@ -4966,7 +6904,7 @@ if _hits:
     # "tool caller" in this file. Shipping them is fixed in .vercelignore; the
     # historical rows stay in the store and are excluded here by name.
     _TOOLING = {"curl", "wget", "unknown", "python-urllib", "python-requests",
-                "whatagentsbuy-x402", "touchstone-probe", "vercel", "go-http-client",
+                "whatagentsbuy-x402", "touchstone-probe", "whatagentsbuy-probe", "vercel", "go-http-client",
                 "test", "wab-diag-neil", "-", None}
     _by_client = collections.Counter((h.get("client") or "unknown") for h in _hits)
     _agent_tool_hits = [h for h in _hits if h.get("tool")
@@ -5075,7 +7013,8 @@ def refresh_claude_md():
     state = (
         f"**LIVE: {SITE}** (Vercel, apex domain, www 308s to it). Rebuilt and deployed daily.\n"
         f"Repo: github.com/neilkpatel/touchstone (private). Authored by **{AUTHOR}** (real name; the "
-        f"@crowdturtle pseudonym is retired from the page), contact via LinkedIn, no email.\n\n"
+        f"@crowdturtle pseudonym is retired from the page), contact via the form at /contact, GitHub issues "
+        f"and LinkedIn; no email address is published.\n\n"
         f"As of **{TODAY}**: {len(_graded)} ratings across {len(_svcs)} services, {len(NOTES)} field notes, "
         f"{_kinds.get('study', 0)} Key Insight studies, {_kinds.get('news', 0)} news "
         f"post{'s' if _kinds.get('news', 0) != 1 else ''}, "

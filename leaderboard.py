@@ -10,7 +10,7 @@ one-day number under a seven-day heading. They fill in as the daily job runs.
 
 Writes data/leaderboard.json for the site.
 """
-import glob, gzip, json, math, os, time
+import glob, gzip, json, math, os, re, time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,9 +51,99 @@ def _owners_from_origins(origins):
     out = {}
     for addr, rows in owners.items():
         head = sorted(rows, key=_brandiness)[0]
+        hosts = sorted({r["origin"] for r in rows})
         out[addr] = {"service": head.get("service") or head["origin"], "host": head["origin"],
-                     "grade": head.get("grade"), "shares": len(rows)}
+                     "grade": head.get("grade"), "shares": len(rows),
+                     # Who else advertises this address. The row is named after ONE host, but the
+                     # dollars are everything paid to the address; without this list nobody can
+                     # tell a single seller from several hosts pooled behind one wallet.
+                     "hosts": [h for h in hosts if h != head["origin"]],
+                     "names": len(name_families(hosts)) if len(hosts) > 1 else 1}
     return out
+
+
+# --- who shares a payment address ------------------------------------------------
+# 11/20/26. Money is counted by address, and 392 of the 2,175 advertised addresses were
+# advertised by more than one host. Most are one site under two hostnames (a brand domain
+# plus its deploy URL), but 180 carried two or more different-looking names. Some sellers
+# settle through a facilitator and say so in their own docs (SafeGate's reads: payTo is
+# "the facilitator's treasury, not SafeGate"), so volume at such an address belongs to
+# every seller behind it. The old flag was a bare "shared wallet" chip. These helpers say
+# how many hosts and how many names.
+#
+# This counts NAMES, not owners. Two names can be one operator with two brands; one name
+# family can, rarely, be two unrelated sites that happen to share a word. So the site only
+# ever states what is checkable: which hostnames advertise the address.
+_PLATFORM_SUFFIXES = ("vercel.app", "onrender.com", "workers.dev", "run.app", "railway.app", "github.io",
+                      "netlify.app", "fly.dev", "pages.dev", "herokuapp.com", "zeabur.app", "replit.app",
+                      "web.app", "azurewebsites.net", "amazonaws.com", "cloudfront.net", "ngrok-free.app",
+                      "ngrok.app", "deno.dev", "supabase.co", "hf.space", "trycloudflare.com", "zuplo.dev",
+                      "sslip.io")
+_TWO_PART_TLDS = ("co.uk", "com.br", "com.au", "co.jp", "co.in", "com.cn", "co.kr", "com.tr", "com.mx")
+_GENERIC_WORDS = {"www", "api", "app", "apps", "mcp", "x402", "402", "pay", "agent", "agents", "staging",
+                  "preview", "prod", "production", "dev", "git", "new", "main", "test", "demo", "beta",
+                  "the", "web", "site", "server", "service", "services", "gateway", "proxy"}
+SHARED_HOSTS_CAP = 12      # hosts listed per row; the count is always the full number
+
+
+def _site_key(host):
+    """The part of a hostname that names the site: the tenant label on a hosting platform
+    (alpha-omega.vercel.app -> alpha-omega), otherwise the registrable name (api.exa.ai -> exa)."""
+    h = (host or "").lower().split(":")[0]
+    if h.startswith("www."):
+        h = h[4:]
+    for p in _PLATFORM_SUFFIXES:
+        if h.endswith("." + p):
+            labels = h[: -len(p) - 1].split(".")
+            # the tenant sits next to the platform; skip a short region label (name.d2.zuplo.dev)
+            return next((x for x in reversed(labels) if len(x) >= 3), labels[-1])
+    parts = h.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_PART_TLDS:
+        return parts[-3]
+    return parts[-2] if len(parts) >= 2 else h
+
+
+def _name_tokens(key):
+    """Words in a site key that could identify it. Generic words and deploy hashes are dropped."""
+    toks = {t for t in re.split(r"[^a-z0-9]+", key)
+            if len(t) >= 3 and t not in _GENERIC_WORDS and not re.fullmatch(r"[0-9a-f]{6,}", t)}
+    return toks or {key}
+
+
+def name_families(hosts):
+    """Group hostnames that plainly carry the same name: ax1.vc with ax1-new.vercel.app,
+    blockrun.ai with blockrun-staging-67f24c9.vercel.app. Returns a list of sorted groups."""
+    hosts = sorted(set(hosts))
+    parent = {h: h for h in hosts}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    toks = {h: _name_tokens(_site_key(h)) for h in hosts}
+    for i, a in enumerate(hosts):
+        for b in hosts[i + 1:]:
+            same = bool(toks[a] & toks[b]) or any(
+                min(len(x), len(y)) >= 4 and (x.startswith(y) or y.startswith(x))
+                for x in toks[a] for y in toks[b])
+            if same:
+                parent[find(a)] = find(b)
+    fam = defaultdict(list)
+    for h in hosts:
+        fam[find(h)].append(h)
+    return sorted(fam.values())
+
+
+def shared_fields(meta):
+    """The row fields that say who else is paid at this address. All None when it is not shared."""
+    others = (meta or {}).get("hosts") or []
+    if not others:
+        return {"shared_host_count": None, "shared_names": None, "shared_hosts": None}
+    return {"shared_host_count": len(others) + 1,          # this host included
+            "shared_names": (meta or {}).get("names") or 1,
+            "shared_hosts": others[:SHARED_HOSTS_CAP]}
 
 
 HISTORY_FILE = "payto_history.json"
@@ -202,6 +292,45 @@ REPEAT_FULL_AT = 0.30          # returning share for full repeat marks
 ODS_FLAG_BELOW = 40            # /organic flags a score under this
 ONE_WALLET_SHARE = 0.9         # one wallet this share of the dollars or more
 
+# Seller-funded demand (Neil 12/5/26, "post and fix"). api-xpay.com made 1 in 5 Base x402
+# payments over 30 days by sending its own USDC to fresh wallets that paid it straight back,
+# and the shape score above called it "mixed", organic 65: rotating wallets pass breadth,
+# spread and repeat. The payout ratio cannot catch this (retired 8/30 for conflating recyclers
+# with treasuries and resellers). The specific chain fact can: the seller sent USDC to a wallet
+# BEFORE that wallet first paid it. research/self_funding/order_census.py measures it per tape
+# day. A seller whose dollars on a measured day came mostly from such wallets is labelled
+# "seller-funded" for any window holding that day (worst day carried, like concentration), and
+# its Organic Demand Score is 0. A shape on chain, not a verdict on intent.
+SELLER_FUNDED_SHARE = 0.5
+SELF_FUNDING_DIR = os.path.join(HERE, "research", "self_funding")
+
+
+def load_seller_funded(path=SELF_FUNDING_DIR):
+    """{tape day: {address: order-census row}} from every order_<day>.json written so far."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(path, "order_*.json"))):
+        day = os.path.basename(f)[len("order_"):-len(".json")]
+        try:
+            rows = json.load(open(f)).get("rows", [])
+        except (OSError, ValueError):
+            continue
+        out[day] = {r["seller"].lower(): r for r in rows if r.get("seller")}
+    return out
+
+
+def seller_funded_in(addr, dates, sf):
+    """The worst measured day in `dates` on which `addr` took SELLER_FUNDED_SHARE or more of its
+    dollars from wallets it had funded first, or None."""
+    worst = None
+    for d in dates:
+        r = (sf.get(d) or {}).get(addr.lower())
+        if not r or (r.get("prefunded_share") or 0) < SELLER_FUNDED_SHARE:
+            continue
+        if worst is None or r["prefunded_share"] > worst["share"]:
+            worst = {"share": round(r["prefunded_share"], 4), "day": d,
+                     "wallets": r.get("funded_before"), "usdc": round(r.get("usdc_from_prefunded") or 0, 4)}
+    return worst
+
 
 def organic_score(payers, repeat, top1, hhi, settlements):
     """Organic Demand Score, 0 to 100: how much of a service's traffic looks like
@@ -296,11 +425,13 @@ def main():
            "first_day": days[0]["date"], "last_day": days[-1]["date"],
            "windows": {}}
 
+    SF = load_seller_funded()
     for label, n in (("1d", 1), ("7d", 7), ("30d", 30)):
         agg, got, dates = window(n)
         rows = []
         for addr, v in agg.items():
             meta = a2s.get(addr, {})
+            sf = seller_funded_in(addr, dates, SF) if (v.get("usdc") or 0) > 0 else None
             # Paid-demand metrics require PAID demand (D3): eleven address-days
             # of zero-dollar transfers once earned demand scores of 40-60. No
             # dollars, no demand shape; the row stays (it is real chain
@@ -319,6 +450,7 @@ def main():
                 # comes from the last host that did (a rotated payTo).
                 "payto_retired": bool(meta.get("retired")) or None,
                 "shared_wallet": meta.get("shares", 1) > 1,
+                **shared_fields(meta),
                 "usdc": round(v["usdc"], 4),
                 "usdc_out": round(v["usdc_out"], 4),
                 "kept": round(v["usdc"] - v["usdc_out"], 4),
@@ -339,11 +471,16 @@ def main():
                 "top_payer_share": v["top1"],
                 "top5_payer_share": v["top5"],
                 "payer_hhi": v["hhi"],
-                "demand": (demand_label(v["payers"], v["repeat"], v["top1"], v["hhi"])
+                "demand": ("seller-funded" if sf else
+                           demand_label(v["payers"], v["repeat"], v["top1"], v["hhi"])
                            if (v.get("usdc") or 0) > 0 else None),
                 # Organic Demand Score: the shape of the demand as one number,
                 # with its components kept so it can always be taken apart.
-                "organic_score": (ods or {}).get("score"),
+                # Zero when the seller funded its own buyers (see SELLER_FUNDED_SHARE);
+                # the parts stay, so the shape it would otherwise have scored is visible.
+                "organic_score": (0 if sf and ods and ods.get("score") is not None
+                                  else (ods or {}).get("score")),
+                "seller_funded": sf,
                 "organic_parts": (ods or {}).get("parts"),
                 "organic_confidence": (ods or {}).get("confidence"),
                 # Every shape metric above is measured on Base only. Revenue below

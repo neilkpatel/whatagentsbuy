@@ -196,6 +196,38 @@ test("outcome-named aliases route to the right handler", async () => {
   assert.equal(seller.host, "a.example");
 });
 
+// 12/17/26: api.aiphabrainlab.com and sipiteno.com had each been paid three times and check_before_paying
+// called both "verified", while this tool answered "Never bought from". One record now feeds both.
+test("look_up_seller never says 'never bought from' about a seller we have paid", async () => {
+  const pf = { generated: "2026-12-17T12:30:38Z", sellers: {
+    "paid.example": { light: "green", confidence: "verified", confidence_basis: "backed by 3 settled payments",
+      settled_payments: 3, receipts: 3, delivered: 3, accurate: 0, disputes: 0, page: true,
+      history: { times_paid: 3, first_paid: "2026-12-16 12:34:57", last_paid: "2026-12-16 12:34:57", last_verdict: "delivered" } },
+    "probed.example": { light: "red", confidence: "checked", confidence_basis: "free live checks only", checked_live: true, settled_payments: 0 },
+  } };
+  const fx = { "/api/ratings.json": { ratings: [] }, "/api/leaderboard.json": { rows: [] }, "/api/preflight.json": pf };
+  const paid = await runTool("look_up_seller", { host: "paid.example" }, mockFetch(fx));
+  assert.equal(paid.found, true);
+  assert.equal(paid.our_test_purchases.times_paid, 3);
+  assert.equal(paid.our_test_purchases.delivered_in_full, 3);
+  assert.equal(paid.pre_payment_check.verdict, "CLEAR");
+  assert.equal(paid.pre_payment_check.confidence, "verified");
+  assert.equal(paid.seller_page, "https://whatagentsbuy.com/s/paid.example");
+  assert.ok(!JSON.stringify(paid).includes("Never bought from"));
+  // probed for free, never paid: still "not found", but it now carries the same verdict the other tool gives
+  const probed = await runTool("look_up_seller", { host: "probed.example" }, mockFetch(fx));
+  assert.equal(probed.found, false);
+  assert.equal(probed.pre_payment_check.verdict, "ABORT");
+  assert.equal(probed.pre_payment_check.confidence, "checked");
+  // a host nobody has seen, and a preflight file that fails to load, both still answer
+  const unknown = await runTool("look_up_seller", { host: "nobody.example" }, mockFetch(fx));
+  assert.equal(unknown.found, false);
+  assert.equal(unknown.pre_payment_check, null);
+  const noFile = await runTool("look_up_seller", { host: "paid.example" }, mockFetch({
+    "/api/ratings.json": { ratings: [] }, "/api/leaderboard.json": { rows: [] } }));
+  assert.equal(noFile.found, false);
+});
+
 // find_api now fetches the catalog AND the accuracy corpus, so both must be stubbed.
 const EMPTY_CORPUS = { "/api/categories.json": { generated: "x", categories: {} } };
 

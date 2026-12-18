@@ -60,8 +60,7 @@ def scan_in(addresses, hours, url, tip):
     so it is halved rather than written off (one spam-volume seller can push a
     2000-block window past a public node's result cap).
     """
-    span = int(hours * 3600 / sweep.BLOCK_SECONDS)
-    start = tip - span
+    start, _ = sweep.start_block_for_hours(url, tip, hours)   # real timestamps, not a block-time guess
     topics = [sweep.topic_for(a) for a in addresses]
     batches = [topics[i:i + sweep.ADDR_BATCH] for i in range(0, len(topics), sweep.ADDR_BATCH)]
     windows = list(range(start, tip, sweep.WINDOW_BLOCKS))

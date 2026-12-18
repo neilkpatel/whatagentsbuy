@@ -87,6 +87,7 @@ def main():
 
     subprocess.run(["python3", os.path.join(HERE, "build.py")], check=True)
     if not a.no_deploy:
+        # No --archive=tgz: on 12/16/26 it packed folders .vercelignore keeps out of a normal deploy.
         r = subprocess.run(["vercel", "--prod", "--yes"], cwd=HERE,
                            capture_output=True, text=True, timeout=600)
         ok = "Production:" in (r.stdout + r.stderr)

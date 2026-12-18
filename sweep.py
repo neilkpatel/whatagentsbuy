@@ -36,8 +36,9 @@ TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 # Grouping them as settlement once produced a $138M phantom day, so drop them here.
 BURN_ADDRS = {"0x0000000000000000000000000000000000000000",
               "0x000000000000000000000000000000000000dead"}
+# 12/17/26: the same name tag probe.py sends (probe.UA). This one still named the old address.
 UA = {"Content-Type": "application/json",
-      "User-Agent": "touchstone-probe/0.1 (+https://touchstone.neilkpatel.com)"}
+      "User-Agent": "whatagentsbuy-probe/0.2 (+https://whatagentsbuy.com/bot) independent-x402-review-bot"}
 
 # Ordered by preference. Public endpoints differ in whether they allow eth_getLogs
 # at all, so we fail over rather than trusting any single one. But public Base RPC
@@ -49,8 +50,66 @@ RPCS = ([os.environ["BASE_RPC_URL"]] if os.environ.get("BASE_RPC_URL") else []) 
     "https://base.drpc.org", "https://base-rpc.publicnode.com",
     "https://mainnet.base.org", "https://base.llamarpc.com"]
 
-BLOCK_SECONDS = 2
-WINDOW_BLOCKS = 2000     # public-node log range cap
+# No block-time constant on purpose. Base went from 2 s to 0.2 s blocks on 11/5/26
+# (~18:00 UTC), and the old `hours * 3600 / BLOCK_SECONDS` made every "24h" sweep from
+# 11/6 to 11/16 cover 2.4 hours, a fake 90% market crash that went live. Windows are now
+# found from real block TIMESTAMPS (block_at_ts / start_block_for_hours).
+WINDOW_BLOCKS = 20_000   # ~67 min of chain at 0.2 s blocks, the same chain time the old
+                         # 2,000 covered at 2 s; publicnode serves it in <1 s (tested 11/16)
+                         # and oversized ranges are split on failure anyway.
+
+
+def block_ts(url, n):
+    return int(jrpc(url, "eth_getBlockByNumber", [hex(n), False])["timestamp"], 16)
+
+
+def find_block(ts_of, target_ts, lo, hi):
+    """First block in [lo, hi] whose timestamp is >= target_ts (hi + 1 if none).
+    Interpolation steps, exact on a constant cadence so usually 2-4 lookups,
+    alternate with bisection steps, which guarantee log time when the cadence
+    changes inside the range (Base's 2 s -> 0.2 s switch). Few lookups matters:
+    public RPCs 429 a plain ~22-call bisection per boundary."""
+    t_lo, t_hi = ts_of(lo), ts_of(hi)
+    if t_lo >= target_ts:
+        return lo
+    if t_hi < target_ts:
+        return hi + 1
+    step = 0
+    while hi - lo > 1:                       # invariant: ts(lo) < target <= ts(hi)
+        if step % 2 == 0 and t_hi > t_lo:
+            g = lo + int((target_ts - t_lo) * (hi - lo) / (t_hi - t_lo))
+            g = min(max(g, lo + 1), hi - 1)
+        else:
+            g = (lo + hi) // 2
+        t = ts_of(g)
+        if t < target_ts:
+            lo, t_lo = g, t
+        else:
+            hi, t_hi = g, t
+        step += 1
+    return hi
+
+
+def block_at_ts(url, target_ts, tip, tip_ts=None, ts_of=None):
+    """First block whose timestamp is >= target_ts, from real timestamps.
+    Assumes nothing about block time except that blocks are never faster than
+    50 ms; if even that fails it widens to genesis."""
+    ts_of = ts_of or (lambda n: block_ts(url, n))
+    tip_ts = ts_of(tip) if tip_ts is None else tip_ts
+    if target_ts > tip_ts:
+        return tip
+    lo = max(1, tip - int((tip_ts - target_ts) / 0.05) - 1)
+    if ts_of(lo) >= target_ts:
+        lo = 1
+    return find_block(ts_of, target_ts, lo, tip)
+
+
+def start_block_for_hours(url, tip, hours, ts_of=None):
+    """(start_block, measured_hours): the block at tip's timestamp minus `hours`."""
+    ts_of = ts_of or (lambda n: block_ts(url, n))
+    tip_ts = ts_of(tip)
+    start = block_at_ts(url, tip_ts - int(hours * 3600), tip, tip_ts, ts_of)
+    return start, (tip_ts - ts_of(start)) / 3600
 ADDR_BATCH = 150         # seller addresses per query
 MAX_RETRIES = 3
 
@@ -131,9 +190,12 @@ def sweep_rpc(addresses, hours):
     # toy range. A quota-limited endpoint passes a 50-block probe and refuses
     # every real one, which is how a doomed endpoint got chosen as primary.
     url, tip = pick_rpc(sample_topics=batches[0] if batches else None)
-    span = int(hours * 3600 / BLOCK_SECONDS)
-    start = tip - span
-    print(f"  provider rpc={url} tip={tip:,} scanning {span:,} blocks (~{hours}h)")
+    start, covered_h = start_block_for_hours(url, tip, hours)
+    span = tip - start
+    print(f"  provider rpc={url} tip={tip:,} scanning {span:,} blocks "
+          f"({covered_h:.2f}h by block timestamps, {hours * 3600 / max(span, 1):.2f}s/block)")
+    if abs(covered_h - hours) > 0.1:
+        raise SystemExit(f"window covers {covered_h:.2f}h, not {hours}h: refusing a mis-sized sweep")
 
     logs, out_logs = [], []
     windows = list(range(start, tip, WINDOW_BLOCKS))
@@ -239,7 +301,8 @@ def sweep_rpc(addresses, hours):
     if failed:
         print(f"  WARNING: {failed}/{total} queries failed after retry; counts are a floor")
     return logs, out_logs, {"provider": "rpc", "endpoint": url, "from_block": start,
-                            "to_block": tip, "failed_queries": failed, "total_queries": total}
+                            "to_block": tip, "failed_queries": failed, "total_queries": total,
+                            "window_hours_measured": round(covered_h, 3)}
 
 
 def decode_out(logs):

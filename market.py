@@ -51,6 +51,12 @@ is the HIGH-VOLUME range (volume is what makes a getLogs response too large),
 so a 4% query-failure rate cost half the transaction count on 8/21. Untrusted
 days stay in the series, flagged, and are excluded from every headline.
 
+From 2026-11-06 a day must also have been swept over its WHOLE window: either a
+timestamp-bounded backfill, or a sweep whose window was measured at full length.
+Base moved to 0.2 s blocks on 11/5 and, until 11/16, the sweep's fixed
+43,200-block "day" covered 2.4 hours. Those eleven files have zero failed
+queries and still hold a tenth of a day.
+
 Usage:
   python3 market.py            # -> data/market.json
   python3 market.py --show
@@ -126,6 +132,20 @@ def is_circular(rec):
     return bool(usd and out is not None and (float(out) / usd) >= PAYOUT_MAX)
 
 
+FULL_WINDOW_FROM = "2026-11-06"      # the first tape day swept after Base's move to 0.2 s blocks
+
+
+def whole_window(d):
+    """Was this day swept over its whole window? Before FULL_WINDOW_FROM the question does not arise (a fixed
+    block count WAS a day). From then on: a timestamp-bounded backfill, or a window measured at full length.
+    healthcheck.py asks the same question of every file; the two must agree."""
+    if (d.get("date") or "") < FULL_WINDOW_FROM:
+        return True
+    meta = d.get("meta") or {}
+    measured = meta.get("window_hours_measured")
+    return bool(meta.get("backfilled")) or (measured is not None and measured >= (d.get("hours") or 24) - 0.1)
+
+
 def build():
     days = []
     for f in day_files():
@@ -172,7 +192,8 @@ def build():
         # may predate the fields the split needs (unsplittable).
         swept_clean = (fq == 0)
         splittable = classifiable >= MIN_CLASSIFIABLE
-        trusted = swept_clean and splittable
+        full_window = whole_window(d)
+        trusted = swept_clean and splittable and full_window
         days.append({
             "date": d.get("date"),
             "basis": meta.get("basis", "rolling_24h"),
@@ -192,6 +213,7 @@ def build():
             "classifiable_share": round(classifiable, 4),
             "swept_clean": swept_clean,
             "splittable": splittable,
+            "full_window": full_window,
             "organic_share": (round(buckets["organic"][0] / tot_u, 4)
                               if tot_u and splittable else None),
             # The dollar share and the payment share are different stories and

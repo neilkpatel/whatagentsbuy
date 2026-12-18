@@ -23,7 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 API = "https://base.blockscout.com/api"
 USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-UA = {"User-Agent": "touchstone-probe/0.1 (+https://touchstone.neilkpatel.com)"}
+# 12/17/26: the same name tag probe.py sends (probe.UA). This one still named the old address.
+UA = {"User-Agent": "whatagentsbuy-probe/0.2 (+https://whatagentsbuy.com/bot) independent-x402-review-bot"}
 PAGE = 100          # most recent settlements sampled per address
 WORKERS = 6         # polite against a free public indexer
 RETRIES = 2

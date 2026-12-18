@@ -7,7 +7,7 @@ against fixtures, plus a couple of file-behaviour checks. If this passes, the
 class of error that has cost us real money and real corrections cannot recur
 silently.
 """
-import json, os, sys, tempfile
+import html, json, os, sys, tempfile
 import backfill_sweep, buyers, conform, leaderboard, market, og_x402, promote_verified, sweep, sweep_solana, whatsnew
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1064,6 +1064,111 @@ def test_preflight_red_only_from_hard_evidence():
     check("a minor short is yellow, not red", V(probe=_CLEAN, receipts=[_short(["a", "b", "c"], ["a"])])["light"] == "yellow")
 
 
+def test_two_rules_of_dec_17():
+    """Neil, 12/17/26, after every red light was re-tested: a payTo that differs from the directory is yellow when
+    the seller's own catalogue or its other routes back it; and a seller this site graded D or F is at least yellow."""
+    import preflight
+    A, B = "0x" + "a" * 40, "0x" + "b" * 40
+    ok = {"adv_accepts": [["base", A, 0.01]], "live_accepts": [["eip155:8453", A, 0.01]], "inconclusive": False}
+    moved = {"adv_accepts": [["base", A, 0.01]], "live_accepts": [["eip155:8453", B, 0.01]], "inconclusive": False}
+    V = lambda checks, **kw: preflight.verdict("x.com", preflight.probe_signals(checks, False), kw.get("receipts", []), None, None, kw.get("grades"))
+    check("rule 1: one route moved while another still matches is yellow", V([ok, moved])["light"] == "yellow")
+    check("rule 1: every route moved and the seller's own catalogue names the new address is yellow",
+          V([dict(moved, own_names_live=True)])["light"] == "yellow")
+    check("rule 1: every route moved and nothing backs it is still red",
+          V([moved])["light"] == "red" and V([dict(moved, own_names_live=False)])["light"] == "red"
+          and V([dict(moved, own_names_live=None)])["light"] == "red")
+    check("rule 1: the catalogue must back EVERY route that moved",
+          V([dict(moved, own_names_live=True), dict(moved, own_names_live=False)])["light"] == "red")
+    check("rule 1: the yellow says why, and never says the money goes somewhere wrong",
+          "wallet change" in str(V([ok, moved])["reasons"]) and "Money would go" not in str(V([ok, moved])["reasons"]))
+    check("rule 1: a phantom paywall is red whatever the address story is",
+          preflight.verdict("x.com", dict(preflight.probe_signals([ok, moved], True)), [], None)["light"] == "red")
+    F = {"grade": "F", "title": "Charged twice, no goods", "url": "https://whatagentsbuy.com/p/x", "date": "2026-09-01"}
+    D = {"grade": "D+", "title": "Late and short", "url": "https://whatagentsbuy.com/p/y", "date": "2026-10-01"}
+    C = {"grade": "C", "title": "Fine, mostly", "url": "https://whatagentsbuy.com/p/z", "date": "2026-10-02"}
+    check("rule 2: an F turns a clean green yellow, and the reason links the grade",
+          V([ok], grades=[F])["light"] == "yellow" and "/p/x" in str(V([ok], grades=[F])["reasons"]))
+    check("rule 2: a D does too, and a C does not", V([ok], grades=[D])["light"] == "yellow" and V([ok], grades=[C])["light"] == "green")
+    check("rule 2: a seller known only by its F is yellow, not unrated",
+          preflight.verdict("x.com", None, [], None, None, [F])["light"] == "yellow")
+    check("rule 2: with both on file the F is the one named", "graded this seller F" in str(V([ok], grades=[D, F])["reasons"]))
+    check("rule 2: a grade never softens a red", V([moved], grades=[F])["light"] == "red")
+    check("rule 2: no grades changes nothing", V([ok])["light"] == "green" and V([ok], grades=[])["light"] == "green")
+
+
+def test_paid_and_answered_with_an_error_is_yellow_until_confirmed():
+    """Neil, 12/17/26: a seller that was paid three times and answered three errors should carry a warning, not
+    "no letter" and nothing else. Yellow, because one round is not a confirmed fault; never red on this alone."""
+    import preflight
+    v = preflight.verdict("x.com", None, [], None, None, None, {"n": 3, "date": "2026-12-17", "url": "https://whatagentsbuy.com/p/x"})
+    check("paid and errored: the light is yellow, and the reason says how many, when, and that it is unconfirmed",
+          v["light"] == "yellow" and "3 times on 2026-12-17" in str(v["reasons"]) and "Not yet confirmed" in str(v["reasons"]))
+    check("paid and errored: nothing on file changes nothing", preflight.verdict("x.com", None, [], None)["light"] == "gray")
+    v2 = preflight.verdict("x.com", None, [], None, None, None, {"n": 4, "date": "2026-12-17", "rounds": 2})
+    check("paid and errored again on a second round: red, and the reason says a second round confirmed it",
+          v2["light"] == "red" and "second round" in str(v2["reasons"]))
+
+
+def test_a_charged_error_that_was_fixed_and_bought_again_is_history_not_a_warning():
+    """12/18/26: Eurocompliance fixed the fault our check hit and the same three requests then delivered. The
+    errors stay in the reasons; they no longer colour the light."""
+    import preflight
+    ce = {"n": 4, "date": "2026-12-17", "rounds": 2, "cleared": {"date": "2026-12-18", "n": 3}}
+    deliv = [{"kind": "delivery", "verdict": {"status": "delivered"}, "payment": {"paid": True},
+              "promise": {"fields": ["a"]}, "delivery": {"missing": []}}] * 3
+    v = preflight.verdict("x.com", _CLEAN, deliv, None, None, None, ce)
+    txt = str(v["reasons"])
+    check("fixed and re-bought: the light is green again", v["light"] == "green")
+    check("fixed and re-bought: the reasons still say what happened and when it was fixed",
+          "4 times on 2026-12-17" in txt and "fixed the fault" in txt and "2026-12-18" in txt)
+    check("fixed and re-bought: no red and no yellow reason is left from the errors",
+          not any(r["level"] in ("red", "yellow") for r in v["reasons"]))
+    v2 = preflight.verdict("x.com", _CLEAN, deliv, None, None, None, {"n": 4, "date": "2026-12-17", "rounds": 2})
+    check("not re-bought: the same seller is still red", v2["light"] == "red")
+
+
+def test_a_recheck_covered_by_the_earlier_fee_is_gold():
+    """Neil, 12/18/26: "didnt euro complaince pay me? why isnt it in a godld box". A re-check after the seller's fix
+    is part of the order it paid for: gold, with the fee recorded once."""
+    import submissions as S
+    fee = {"tx": "0x" + "ab" * 32, "usdc": 1.0, "paid": "2026-12-17"}
+    first = {"bought": "2026-12-17", "ordered_at": "2026-12-17T03:03:55Z", "bought_at": "2026-12-17T18:13:18Z", "fee": fee, "post": "first-post"}
+    row = {"host": "x.example.com", "submitted": "2026-12-14", "via": "github", "issue": 72, "network": "base", "status": "checked",
+           "bought": "2026-12-18", "ordered_at": "2026-12-17T23:50:00Z", "bought_at": "2026-12-18T18:41:52Z", "post": "re-post",
+           "earlier": [first], "covered_by_fee": fee["tx"]}
+    check("a re-check covered by its own earlier fee is valid", not S.validate([row]))
+    check("both the first check and the re-check wear gold", {"first-post", "re-post"} <= S.gold_posts([row]))
+    bad = dict(row, covered_by_fee="0x" + "cd" * 32)
+    check("covered_by_fee naming a fee it did not pay is refused", any("covered_by_fee" in e for e in S.validate([bad])))
+    free = {k: v for k, v in row.items() if k != "covered_by_fee"}
+    check("without it, the re-check is not gold", "re-post" not in S.gold_posts([free]))
+
+
+def test_a_real_answer_under_other_field_names_is_yellow_at_worst():
+    """Neil, 12/18/26: "real answer under diff field name yellow at worst, clawfetch green". A short flagged as
+    renamed is yellow and worded as a shape mismatch; an empty or unflagged miss stays red; a short on a route a
+    later paid call delivered in full is history."""
+    import preflight
+    def rec(url, status, ts, fields=("a", "b"), missing=("a", "b")):
+        return {"kind": "delivery", "ts": ts, "seller": {"url": url}, "verdict": {"status": status, "reverified": status == "short"},
+                "payment": {"paid": True}, "promise": {"fields": list(fields)},
+                "delivery": {"missing": list(missing) if status == "short" else []}}
+    short = rec("https://x.com/r", "short", "2026-08-30")
+    v = preflight.verdict("x.com", _CLEAN, [short], None, renamed_urls={"https://x.com/r"})
+    check("renamed: yellow, never red", v["light"] == "yellow" and not any(r["level"] == "red" for r in v["reasons"]))
+    check("renamed: the reason says the answer was real and the shape differs", "real answer" in str(v["reasons"]) and "shape" in str(v["reasons"]))
+    v2 = preflight.verdict("x.com", _CLEAN, [short], None)
+    check("not flagged: the same short is still red", v2["light"] == "red")
+    later = rec("https://x.com/r", "delivered", "2026-12-18")
+    v3 = preflight.verdict("x.com", _CLEAN, [short, later], None, renamed_urls={"https://x.com/r"})
+    check("delivered in full later on the same route: green, and the old short is kept as history",
+          v3["light"] == "green" and "delivered in full when we bought it again on 2026-12-18" in str(v3["reasons"]))
+    other = rec("https://x.com/other", "delivered", "2026-12-18")
+    v4 = preflight.verdict("x.com", _CLEAN, [short, other], None)
+    check("a later delivery on a DIFFERENT route clears nothing", v4["light"] != "green")
+
+
 def test_preflight_light_levels():
     import preflight
 
@@ -1126,6 +1231,83 @@ def test_probe_signals_are_tristate():
               {"adv_amount": 0.01, "live_amount": 0.05, "inconclusive": False}], False)["price_ok"] is False)
     check("payTo compared case-insensitively",
           ps([{"adv_payto": "0xAAAA", "live_payto": "0xaaaa", "inconclusive": False}], False)["payto_ok"] is True)
+
+
+def test_payto_reads_every_accept():
+    """12/17/26: a re-test of all 236 red lights found 50 sellers wearing an ABORT that was ours. Each takes
+    payment on two rails (Base and Solana), is listed under one address and quotes the other FIRST. The probe
+    compared the first accept on each side, so the listed address, sitting in the same quote, never got read."""
+    import preflight, probe
+    pa, ps = preflight.payto_agrees, preflight.probe_signals
+    BASE_A, BASE_B = "0x" + "a" * 40, "0x" + "b" * 40
+    SOL = "FroU1zanPo3JUNxtqwaNLcjAzpQPAzws9ankrAQAGsK6"
+    SOLNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+    two_rails = {"adv_payto": SOL, "live_payto": BASE_A, "inconclusive": False,
+                 "adv_accepts": [["solana", SOL]], "live_accepts": [["eip155:8453", BASE_A], [SOLNET, SOL]]}
+    check("payTo: listed under its Solana address, quoting Base first, is a match (the 12/17 false red)",
+          pa(two_rails) is True and ps([two_rails], False)["payto_ok"] is True)
+    check("payTo: a lone Solana address against a lone Base address is unmeasured (the old string compare said mismatch)",
+          pa({"adv_payto": SOL, "live_payto": BASE_A}) is None)
+    changed = {"adv_payto": BASE_A, "live_payto": BASE_B, "inconclusive": False,
+               "adv_accepts": [["eip155:8453", BASE_A]], "live_accepts": [["eip155:8453", BASE_B]]}
+    check("payTo: one rail, a different address, is still a mismatch", pa(changed) is False and ps([changed], False)["payto_ok"] is False)
+    check("payTo: a Base address that changed is not excused by a Solana one that did not",
+          pa({"adv_accepts": [["base", BASE_A], ["solana", SOL]], "live_accepts": [["eip155:8453", BASE_B], [SOLNET, SOL]]}) is False)
+    check("payTo: 'base' and 'eip155:8453' are the same network", pa({"adv_accepts": [["base", BASE_A]], "live_accepts": [["eip155:8453", BASE_A.upper().replace("0X", "0x")]]}) is True)
+    check("payTo: a listing that covers only Solana says nothing about a Base-only quote (unmeasured, never a mismatch)",
+          pa({"adv_accepts": [["solana", SOL]], "live_accepts": [["eip155:8453", BASE_A]]}) is None)
+    check("payTo: no network labels on either side falls back to kind of address, and still catches a swap",
+          pa({"adv_accepts": [[None, BASE_A]], "live_accepts": [[None, BASE_B]]}) is False
+          and pa({"adv_accepts": [[None, BASE_A]], "live_accepts": [[None, BASE_B], [None, BASE_A]]}) is True)
+    check("payTo: rows written before 12/17 (one address a side) read exactly as they did",
+          pa({"adv_payto": "0xAbC", "live_payto": "0xabc"}) is True and pa({"adv_payto": BASE_A, "live_payto": BASE_B}) is False
+          and pa({"adv_payto": BASE_A, "live_payto": None}) is None)
+    # the probe keeps every accept, from the body and from the header
+    import base64, json as _json
+    body = _json.dumps({"x402Version": 2, "accepts": [
+        {"scheme": "exact", "network": "eip155:8453", "amount": "15000", "payTo": BASE_A, "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"},
+        {"scheme": "exact", "network": SOLNET, "amount": "15000", "payTo": SOL, "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"}]})
+    q = probe.parse_quote(402, {}, body)
+    check("probe: a two-rail quote keeps both addresses, each with its price",
+          q["accepts_all"] == [["eip155:8453", BASE_A, 0.015], [SOLNET, SOL, 0.015]], q.get("accepts_all"))
+    hdr = {"Payment-Required": base64.b64encode(body.encode()).decode()}
+    check("probe: the same quote carried in the header keeps both too",
+          probe.parse_quote(402, hdr, "")["accepts_all"] == [["eip155:8453", BASE_A, 0.015], [SOLNET, SOL, 0.015]])
+    check("probe: a listing's accepts are all kept", [r[:2] for r in probe.catalog_accepts(
+          {"accepts": [{"network": "solana", "payTo": SOL}, {"network": "base", "payTo": BASE_A}]})] == [["solana", SOL], ["base", BASE_A]])
+    # the same rule for the price: the listed price may be another accept of the same quote
+    pr = preflight.price_agrees
+    check("price: the listed price is one of two the live quote offers (the 12/17 false yellow)",
+          pr({"adv_amount": 0.01, "live_amount": 0.02, "adv_accepts": [["solana", SOL, 0.01]],
+              "live_accepts": [["eip155:8453", BASE_A, 0.02], [SOLNET, SOL, 0.01]]}) is True)
+    check("price: the same network at a different price is still a mismatch",
+          pr({"adv_accepts": [["base", BASE_A, 0.002]], "live_accepts": [["eip155:8453", BASE_A, 0.0022]]}) is False)
+    check("price: rows written before 12/17 read as they did",
+          pr({"adv_amount": 0.01, "live_amount": 0.01}) is True and pr({"adv_amount": 0.01, "live_amount": 0.05}) is False
+          and pr({"adv_amount": 0.0, "live_amount": 0.05}) is False and pr({"adv_amount": 0.001, "live_amount": None}) is None)
+    # one rule, used by the grade, the light and the buy filter: no second comparison anywhere
+    import re
+    for name in ("probe.py", "conform.py", "preflight.py", "build.py"):
+        src = open(os.path.join(HERE, name)).read()
+        check(f"payTo: {name} compares addresses only through preflight.payto_agrees",
+              not re.search(r'\["adv_payto"\]\.lower\(\)\s*[!=]=\s*c[x]?\["live_payto"\]', src), name)
+
+
+def test_paid_orders_queue_in_the_order_they_paid_to_the_minute():
+    """12/17/26: api.eurocompliancestudio.com paid at 03:03 UTC and api.paxiom.org at 16:32 UTC, the same date.
+    The queue promises "in the order they paid" and showed the later one first."""
+    import submissions as S
+    fee = {"tx": "0x" + "1" * 64, "usdc": 1.0, "paid": "2026-12-17"}
+    early = {"host": "early.example.com", "submitted": "2026-12-14", "via": "github", "issue": 72, "network": "base",
+             "status": "queued", "ordered_at": "2026-12-17T03:03:55Z", "fee": fee}
+    late = {"host": "late.example.com", "submitted": "2026-12-17", "via": "site", "network": "base",
+            "status": "queued", "ordered_at": "2026-12-17T16:32:50Z", "fee": dict(fee, tx="0x" + "2" * 64)}
+    older_day = {"host": "older.example.com", "submitted": "2026-12-10", "via": "site", "network": "base",
+                 "status": "queued", "fee": dict(fee, tx="0x" + "3" * 64, paid="2026-12-16")}
+    free = {"host": "free.example.com", "submitted": "2026-12-01", "via": "github", "issue": 5, "network": "base", "status": "queued"}
+    got = [r["host"] for r in S.public_rows([late, free, early, older_day])]
+    check("queue: paid orders come first, oldest payment first, by the minute and not only the day",
+          got == ["older.example.com", "early.example.com", "late.example.com", "free.example.com"], str(got))
 
 
 def test_preflight_rotation_is_never_an_accusation():
@@ -1463,25 +1645,69 @@ def test_every_nav_page_is_in_the_sitemap():
 # An off-by-one at a day edge silently moves ~30 minutes of settlement between
 # two days. Nothing errors; the tape is just quietly wrong.
 
+def _base_chain():
+    """A fake Base: 2 s blocks until 2026-11-05 18:00 UTC, then 0.2 s blocks (five
+    blocks share each integer second), which is what the real chain did."""
+    T0, B0 = 1785801600, 49_506_127                 # 2026-08-04 00:00:00 UTC
+    T_SWITCH = 1793901600                           # 2026-11-05 18:00:00 UTC
+    S = B0 + (T_SWITCH - T0) // 2
+    def ts(n):
+        return T0 + (n - B0) * 2 if n <= S else T_SWITCH + (n - S) // 5
+    return ts, B0, T0, S
+
+
 def test_backfill_day_bounds_are_contiguous_and_exact():
-    """Consecutive UTC days must abut exactly: day N ends where day N+1 begins,
-    minus one block, and each spans exactly 43,200 blocks at Base's 2s cadence."""
-    T0 = 1785801601                    # 2026-08-04 00:00:00 UTC, real anchor
-    B0 = 49_506_127
+    """Consecutive UTC days must abut exactly, and a day is however many blocks
+    the chain actually made: 43,200 at 2 s, 432,000 at 0.2 s, and in between on
+    the day Base switched (11/5/26). Until 11/16 this assumed 2 s forever."""
+    ts, B0, T0, S = _base_chain()
     real = backfill_sweep.block_ts
-    backfill_sweep.block_ts = lambda eps, n: T0 + (n - B0) * 2   # perfect cadence
+    backfill_sweep._ts_cache.clear()
+    backfill_sweep.block_ts = lambda eps, n: ts(n)
     try:
-        anchor, tip = (B0, T0), B0 + 10_000_000
-        a = backfill_sweep.day_bounds(None, "2026-08-04", anchor, tip)
-        b = backfill_sweep.day_bounds(None, "2026-08-05", anchor, tip)
-        check("backfill: day spans exactly 43,200 blocks",
-              a[1] - a[0] + 1 == backfill_sweep.BLOCKS_PER_DAY,
-              f"{a[1] - a[0] + 1}")
-        check("backfill: consecutive days abut with no gap or overlap",
-              b[0] == a[1] + 1, f"day1 ends {a[1]}, day2 starts {b[0]}")
-        check("backfill: anchor day starts at the anchor block", a[0] == B0, f"{a[0]}")
+        anchor, tip = (B0, T0), S + 432_000 * 20
+        d = {k: backfill_sweep.day_bounds(None, k, anchor, tip)
+             for k in ("2026-08-04", "2026-08-05", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-07")}
+        n = {k: v[1] - v[0] + 1 for k, v in d.items()}
+        check("backfill: a 2 s day spans 43,200 blocks", n["2026-08-04"] == 43_200, str(n["2026-08-04"]))
+        check("backfill: a 0.2 s day spans 432,000 blocks", n["2026-11-06"] == 432_000, str(n["2026-11-06"]))
+        check("backfill: the switch day is 18h at 2 s + 6h at 0.2 s",
+              n["2026-11-05"] == 18 * 1800 + 6 * 18_000, str(n["2026-11-05"]))
+        for a, b in (("2026-08-04", "2026-08-05"), ("2026-11-04", "2026-11-05"),
+                     ("2026-11-05", "2026-11-06"), ("2026-11-06", "2026-11-07")):
+            check(f"backfill: {a} and {b} abut with no gap or overlap",
+                  d[b][0] == d[a][1] + 1, f"{d[a][1]} -> {d[b][0]}")
+        check("backfill: anchor day starts at the anchor block", d["2026-08-04"][0] == B0)
     finally:
         backfill_sweep.block_ts = real
+        backfill_sweep._ts_cache.clear()
+
+
+def test_sweep_window_is_measured_in_hours_not_blocks():
+    """The 11/6-11/16 bug: '24h' = 43,200 blocks became 2.4 hours when Base went
+    to 0.2 s blocks. The window must come from timestamps, and nothing in the
+    sweep family may assume a block time again."""
+    import sweep
+    ts, B0, T0, S = _base_chain()
+    tip = S + 432_000 * 10                          # ten days after the switch
+    start, h = sweep.start_block_for_hours(None, tip, 24, ts_of=ts)
+    check("sweep: a 24h window after the switch spans 432,000 blocks", tip - start == 432_000, str(tip - start))
+    check("sweep: and measures 24.0 hours", abs(h - 24) < 0.01, f"{h:.3f}")
+    old_tip = B0 + 43_200 * 30                     # before the switch
+    start, h = sweep.start_block_for_hours(None, old_tip, 24, ts_of=ts)
+    check("sweep: a 24h window before the switch spans 43,200 blocks", old_tip - start == 43_200, str(old_tip - start))
+    calls = []
+    counted = lambda n: (calls.append(n), ts(n))[1]
+    b = sweep.find_block(counted, 1794268800, S, tip)        # 2026-11-10 00:00 UTC
+    check("sweep: find_block lands on the first block at/after the target",
+          ts(b) >= 1794268800 > ts(b - 1), str(b))
+    check("sweep: and needs few timestamp lookups (public RPCs 429 a long bisection)",
+          len(calls) <= 12, f"{len(calls)} lookups")
+    for f, bad in (("sweep.py", "BLOCK_SECONDS"), ("buyer_probe.py", "BLOCK_SECONDS"),
+                   ("classify_settlements.py", "BLOCK_SECONDS"), ("backfill_sweep.py", "BLOCKS_PER_DAY =")):
+        src = open(os.path.join(HERE, f)).read()
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        check(f"{f}: no fixed block-time constant ({bad})", bad not in code)
 
 
 def test_backfill_refuses_partial_over_speed():
@@ -1751,10 +1977,25 @@ def test_every_test_in_this_file_actually_runs():
 # it, and the build aborts before it can produce the fixed output. These tests
 # therefore skip when public/ predates build.py; they run for real on the next
 # tests.py run after a build (the pre-commit hook, and the daily job's gate).
+WINDOW_RULE_SINCE = "2026-12-16"      # the day market.whole_window shipped
+
+
+def _built_under_window_rule(series):
+    """True when this copy of the market series was built on or after the day the whole-window rule shipped."""
+    return str((series or {}).get("generated") or "") >= WINDOW_RULE_SINCE
+
+
 def _built_after_code():
+    # On GitHub Actions the checkout holds only the slice of public/ the daily backup commits (no
+    # index.html, no /submit), and every file gets a fresh mtime, so the stamp check passes on a
+    # build that never happened. Built-page tests ran there and failed from 11/26 to 12/5,
+    # one email per push. They run for real on the Mac, after a build.
+    if os.environ.get("GITHUB_ACTIONS"):
+        return False
     stamp = os.path.join(HERE, "public", "api", "leaderboard.json")
     code = os.path.join(HERE, "build.py")
-    return os.path.exists(stamp) and os.path.getmtime(stamp) >= os.path.getmtime(code)
+    return (os.path.exists(stamp) and os.path.exists(os.path.join(HERE, "public", "index.html"))
+            and os.path.getmtime(stamp) >= os.path.getmtime(code))
 
 
 def test_rubric_weights_are_whole_and_published():
@@ -2004,6 +2245,1815 @@ def test_accuracy_only_host_gets_a_real_page():
             t = open(p, errors="replace").read()
             check(f"{h} page shows its accuracy section", "Accuracy against a primary source" in t)
             check(f"{h} page is honest that it is not graded", "not yet graded" in t or "No purchase-based grade" in t)
+
+
+# --- seller submissions queue (/submit) ----------------------------------------
+# 11/19/26: sellers were asking for a paid check through GitHub issues and through
+# LinkedIn notes nobody saw. The queue is hand-edited, so the file is the risk:
+# a typo, a status that claims a purchase that never happened, or a private sender
+# named in public.
+def _sub(**kw):
+    row = {"host": "seller.example.com", "submitted": "2026-10-20", "via": "github", "issue": 5,
+           "network": "base", "status": "queued"}
+    row.update(kw)
+    return row
+
+
+def test_submissions_file_is_publishable():
+    import submissions
+    rows = submissions.load()
+    errs = submissions.validate(rows)
+    check("data/submissions.json validates clean", not errs, "; ".join(errs[:4]))
+    check("submissions: every public row came in publicly or was approved",
+          all(r.get("via") in submissions.PUBLIC_VIA or r.get("public_ok") is True for r in rows))
+
+
+def test_submissions_validation_catches_bad_rows():
+    import submissions
+    v = submissions.validate
+    check("a clean row passes", v([_sub()]) == [])
+    check("unknown status is refused", any("status" in e for e in v([_sub(status="soon")])))
+    check("a URL is not a hostname", any("hostname" in e for e in v([_sub(host="https://seller.example.com/api")])))
+    check("uppercase host is refused", any("hostname" in e for e in v([_sub(host="Seller.Example.com")])))
+    check("bad date is refused", any("YYYY-MM-DD" in e for e in v([_sub(submitted="10/20/26")])))
+    check("unknown network is refused", any("network" in e for e in v([_sub(network="tron")])))
+    check("same host twice is refused", any("twice" in e for e in v([_sub(), _sub(issue=6)])))
+    check("a host repeated under 'also' is refused",
+          any("twice" in e for e in v([_sub(), _sub(host="b.example.com", also=["seller.example.com"])])))
+    check("GitHub row needs its issue number", any("issue number" in e for e in v([_sub(issue=None)])))
+    # 'bought' is a claim that money moved. It needs the date of the payment.
+    check("bought without a purchase date is refused",
+          any("'bought' date" in e for e in v([_sub(status="bought")])))
+    check("bought with a date passes", v([_sub(status="bought", bought="2026-11-16")]) == [])
+    check("bought before submitted is refused",
+          any("before it was submitted" in e for e in v([_sub(status="bought", bought="2026-10-01")])))
+    # The rule that keeps a private DM sender off the public page.
+    check("a LinkedIn submission is refused until approved",
+          any("private channel" in e for e in v([_sub(via="linkedin", issue=None)])))
+    check("a LinkedIn submission passes once marked public_ok",
+          v([_sub(via="linkedin", issue=None, public_ok=True)]) == [])
+    check("a non-list file is refused", v({"host": "x"}) != [])
+    # 'checked' says a result is posted. It needs the purchase date and the post that carries it.
+    check("checked with its date and post passes",
+          v([_sub(status="checked", bought="2026-11-20", post="first-five-from-the-queue")]) == [])
+    check("checked without a purchase date is refused",
+          any("'bought' date" in e for e in v([_sub(status="checked", post="some-post")])))
+    check("checked without a post is refused",
+          any("needs the id of the post" in e for e in v([_sub(status="checked", bought="2026-11-20")])))
+    check("a post that is not a slug is refused",
+          any("not a post id" in e for e in v([_sub(status="checked", bought="2026-11-20", post="/p/x y")])))
+
+
+def test_submissions_render():
+    import submissions
+    rows = [_sub(host="late.example.com", submitted="2026-10-21", issue=9),
+            _sub(host="early.example.com", submitted="2026-09-29", issue=3, name="<b>Early</b>"),
+            _sub(host="paid.example.com", submitted="2026-10-16", issue=4, status="bought", bought="2026-11-16",
+                 also=["paid2.example.com"])]
+    out = submissions.rows_html(rows, page_hosts={"paid.example.com"})
+    check("queue is oldest first", "early.example.com" in out[0] and "late.example.com" in out[2])
+    check("a seller-supplied name is escaped", "&lt;b&gt;Early&lt;/b&gt;" in out[0] and "<b>Early</b>" not in out[0])
+    check("a host with a built page links to it", '<a href="/s/paid.example.com">' in out[1])
+    check("a host with no page is plain text, never a dead link",
+          'href="/s/paid2.example.com"' not in out[1] and "paid2.example.com" in out[1]
+          and 'href="/s/early.example.com"' not in out[0])
+    check("a bought row shows the purchase date", "Nov&nbsp;16, 2026" in out[1])
+    check("the row carries its network", "Base" in out[1])
+    same_day = submissions.public_rows([_sub(host="zzz.example.com", issue=9), _sub(host="aaa.example.com", issue=11)])
+    check("same-day arrivals keep arrival order, not alphabetical", same_day[0]["host"] == "zzz.example.com")
+    check("each row links its public thread", "/issues/3" in out[0] and "/issues/4" in out[1])
+    done = submissions.rows_html([_sub(status="checked", bought="2026-11-20", post="first-five-from-the-queue")])[0]
+    check("a checked row links its status to the posted result",
+          '<a href="/p/first-five-from-the-queue">Checked, result posted</a>' in done and "Nov&nbsp;20, 2026" in done)
+    check("the api carries the result link",
+          submissions.api_payload([_sub(status="checked", bought="2026-11-20", post="a-post")],
+                                  "https://whatagentsbuy.com", "2026-11-20")["queue"][0]["result"]
+          == "https://whatagentsbuy.com/p/a-post")
+    # 12/4/26: a checked seller gets its page and a line to cite, but only when the page exists
+    site = "https://whatagentsbuy.com"
+    chk = _sub(host="done.example.com", status="checked", bought="2026-11-20", post="a-post")
+    q = submissions.api_payload([chk], site, "2026-12-04", page_hosts={"done.example.com"})["queue"][0]
+    check("a checked row with a page carries the page and its cite line",
+          q["page"] == f"{site}/s/done.example.com"
+          and q["cite"] == f"Independently checked by What Agents Buy: {site}/s/done.example.com")
+    q = submissions.api_payload([chk], site, "2026-12-04")["queue"][0]
+    check("no page, no page link and no cite line", "page" not in q and "cite" not in q)
+    q = submissions.api_payload([_sub(host="wait.example.com")], site, "2026-12-04",
+                                page_hosts={"wait.example.com"})["queue"][0]
+    check("a row still waiting never carries a cite line, even if the host has a page",
+          "cite" not in q and "page" not in q)
+    check("the api explains the cite line", "good or bad" in submissions.api_payload([], site, "2026-12-04")["cite_how"])
+    api = submissions.api_payload(rows, "https://whatagentsbuy.com", "2026-11-19")
+    check("api counts only queued rows as waiting", api["waiting"] == 2)
+    check("api lists every host of a multi-host operator",
+          ["paid.example.com", "paid2.example.com"] in [q["hosts"] for q in api["queue"]])
+    check("api queue is oldest first", api["queue"][0]["hosts"] == ["early.example.com"])
+
+
+def test_submit_page_is_built_and_findable():
+    """The page must exist, carry every queued host, and be reachable from the sitemap,
+    llms.txt and the About page. A page nobody can find is how sellers ended up in
+    LinkedIn connection notes in the first place."""
+    if not _built_after_code():
+        return
+    import submissions
+    p = os.path.join(HERE, "public", "submit", "index.html")
+    check("/submit page exists", os.path.exists(p))
+    if not os.path.exists(p):
+        return
+    if os.path.getmtime(p) < os.path.getmtime(submissions.PATH):
+        return      # the queue was edited after the last build; tests run BEFORE the build, so
+                    # comparing the old page with the new file would block the very build that fixes it
+    t = open(p, errors="replace").read()
+    for r in submissions.load():
+        check(f"/submit lists {r['host']}", r["host"] in t)
+    check("/submit links the GitHub form", "issues/new?template=seller-submission.yml" in t)
+    check("/submit states the check fee and the wallet", "$1" in t and submissions.PAY_TO in t)
+    check("/submit says the fee never buys the grade", "never for the grade" in t)
+    read = lambda rel: open(os.path.join(HERE, "public", rel), errors="replace").read()
+    check("/submit is in the sitemap", "<loc>https://whatagentsbuy.com/submit</loc>" in read("sitemap.xml"))
+    check("/submit is in llms.txt", "/submit" in read("llms.txt"))
+    check("About points sellers to /submit", 'href="/submit"' in read("about/index.html"))
+    home = read("index.html")
+    check("the homepage tells sellers the $1 fee and the wallet, before the feed",
+          "Get checked for $1" in home and submissions.PAY_TO in home
+          and home.find("sellcallout") < home.find('id="feed"'))
+    # 12/16/26, Neil: "lots of content up top before you get to the reviews ... streamline this a little bit".
+    # The seller box is one row with one button; the steps and the wallet are inside it, one click down.
+    box = home[home.find('class="sellbox sellcallout"'):home.find("</section>", home.find('class="sellbox sellcallout"'))]
+    check("homepage: the seller box shows the pitch and one button, with the payment steps folded inside it",
+          'class="sellrow"' in box and 'href="/submit">Get checked' in box
+          and box.find("<details") < box.find(submissions.PAY_TO) < box.find("</details>")
+          and "/x402/check?host=your.host" in box and "never for the grade" in box[:box.find("<details")])
+    check("homepage: the dashboard link is one strip with its three numbers",
+          'class="x402promo slim"' in home and "settled in the last 24 hours" in home and "services tracked" in home
+          and "x402p-h" not in home.split("</style>")[-1])
+    api = json.load(open(os.path.join(HERE, "public", "api", "submissions.json")))
+    check("submissions.json matches the file", len(api["queue"]) == len(submissions.load()))
+    # 12/4/26: every cite line in the queue api points at a page that was actually built, and that
+    # page offers the same line, so a seller copying it can never link a 404
+    cites = [q for q in api["queue"] if q.get("cite")]
+    check("at least one checked seller carries a cite line", bool(cites))
+    for q in cites:
+        host = q["page"].rsplit("/s/", 1)[1]
+        page = os.path.join(HERE, "public", "s", host, "index.html")
+        check(f"cite line for {host} points at a built page", os.path.exists(page))
+        if os.path.exists(page):
+            check(f"{host}'s page offers the same line", html.escape(q["cite"]) in open(page, errors="replace").read())
+
+
+# --- check fees (12/3/26) --------------------------------------------------------
+# Sellers pay $1 into the site wallet and cite the transaction. These guard the three
+# ways that goes wrong: counting money that never reached the wallet, counting a payment
+# under the fee, and letting one payment buy two checks.
+_FEE_TX = "0x" + "ab" * 32
+
+
+def _fee_receipt(amount_usdc, to=None, status="0x1", payer="0x" + "11" * 20, token=None):
+    import fees
+    pad = lambda a: "0x" + "0" * 24 + a.lower()[2:]
+    return {"status": status, "blockNumber": "0x10", "logs": [{
+        "address": token or fees.USDC,
+        "topics": [fees.TRANSFER, pad(payer), pad(to or fees.PAY_TO)],
+        "data": hex(int(round(amount_usdc * 1e6)))}]}
+
+
+def test_fees_judge_receipt():
+    import fees
+    j = fees.judge_receipt
+    check("a $1 USDC transfer into the wallet is a fee", j(_fee_receipt(1.0))["ok"])
+    check("more than the fee counts too", j(_fee_receipt(2.5))["usdc"] == 2.5)
+    check("under the fee is refused and says so", "under" in (j(_fee_receipt(0.99))["reason"] or ""))
+    check("money to another wallet is not a fee", not j(_fee_receipt(5, to="0x" + "22" * 20))["ok"])
+    check("another token is not a fee", not j(_fee_receipt(5, token="0x" + "33" * 20))["ok"])
+    check("a failed transaction is not a fee", not j(_fee_receipt(1.0, status="0x0"))["ok"])
+    check("a missing receipt is 'not found', never a fee", j(None)["reason"] == "not found on Base")
+    check("the payer is read from the transfer", j(_fee_receipt(1.0))["payer"] == "0x" + "11" * 20)
+
+
+def test_fees_finding_and_assigning():
+    import fees
+    a, b = "0x" + "aa" * 32, "0x" + "bb" * 32
+    body = f"### Service URL\n\nhttps://x.example.com\n\n### Check fee transaction\n\n{a}\n\n### Notes\n\nreceipt {b}"
+    check("the fee field wins over other hashes in the body", fees.cited_txs(body) == [a])
+    check("an old issue with no fee field offers every hash in it",
+          fees.cited_txs("paid: " + b.upper().replace("0X", "0x")) == [b])
+    check("the submitter's own comment can carry the fee", fees.cited_txs("no hash here", [f"paid {a}"]) == [a])
+    check("a later comment counts even when the fee field already held another hash",
+          fees.cited_txs(body, [f"paid now: {b}"]) == [a, b])
+    check("a longer hex string is not a transaction hash", fees.find_txs("0x" + "c" * 66) == [])
+    owners, conflicts = fees.assign([
+        {"issue": 50, "created": "2026-12-05T00:00:00Z", "tx": a},
+        {"issue": 45, "created": "2026-12-04T00:00:00Z", "tx": a},
+        {"issue": 46, "created": "2026-12-04T01:00:00Z", "tx": b}])
+    check("a payment belongs to the first submission that cited it", owners[a] == 45 and owners[b] == 46)
+    check("a later copy of the same hash is a conflict, not a second check", conflicts == [(a, 50, 45)])
+    check("the host is read from the issue title",
+          fees.host_of("Seller submission: api.kit-rx.com — historical ECB rates") == "api.kit-rx.com")
+
+
+def test_fees_site_orders_tie_a_payment_to_its_service():
+    """12/10/26: the first $1 fee arrived as a bare transfer and nobody said what it was for.
+    /x402/check takes the hostname with the payment; these rows are how the watcher reads it back."""
+    import fees
+    tx, tx2, tx3 = "0x" + "aa" * 32, "0x" + "bb" * 32, "0x" + "cc" * 32
+    payer, other = "0x" + "11" * 20, "0x" + "22" * 20
+    paid = fees.parse_order({"tool": "paid_check", "host": "API.Example.com", "status": "paid", "ts": "2026-12-11T10:00:05+00:00",
+                             "task": f"tx:{tx}|payer:{payer}|nonce:0x01|route:https://api.example.com/v1/x?a=1"})
+    check("a paid order row gives host, transaction, payer and test route",
+          paid == {"host": "api.example.com", "status": "paid", "ts": "2026-12-11T10:00:05+00:00", "tx": tx,
+                   "payer": payer, "nonce": "0x01", "route": "https://api.example.com/v1/x?a=1"})
+    check("other events are not orders", fees.parse_order({"tool": "find_api", "host": "x.example.com"}) is None
+          and fees.parse_order({"tool": "paid_check", "host": None}) is None)
+    pending = fees.parse_order({"tool": "paid_check", "host": "b.example.com", "status": "pending",
+                                "ts": "2026-12-11T11:00:00+00:00", "task": f"payer:{other}|nonce:0x02"})
+    check("a pending order has no transaction yet", pending["tx"] is None and pending["payer"] == other)
+    pay = {tx: {"ok": True, "usdc": 1.0, "payer": payer, "date": "2026-12-11", "block": 10},
+           tx2: {"ok": True, "usdc": 1.0, "payer": other, "date": "2026-12-11", "block": 11},
+           tx3: {"ok": True, "usdc": 1.0, "payer": other, "date": "2026-12-10", "block": 5, "issue": 61, "host": "c.example.com"}}
+    news = fees.tie_orders(pay, [paid, pending])
+    check("a paid order ties by its transaction", pay[tx].get("host") == "api.example.com" and pay[tx].get("via") == "x402/check"
+          and pay[tx].get("route", "").startswith("https://api.example.com/"))
+    check("a pending order ties by payer to that payer's unclaimed payment", pay[tx2].get("host") == "b.example.com")
+    check("a payment already tied to a GitHub submission is left alone", pay[tx3]["host"] == "c.example.com")
+    check("both ties are reported once", sorted(news) == sorted([tx, tx2]) and fees.tie_orders(pay, [paid, pending]) == [])
+    lone = {tx: {"ok": True, "usdc": 1.0, "payer": payer, "date": "2026-12-10", "block": 1}}
+    check("a payment with no order stays untied", fees.tie_orders(lone, [pending]) == [] and "host" not in lone[tx])
+
+
+def test_submissions_fee_rules():
+    import submissions
+    v = submissions.validate
+    fee = {"tx": _FEE_TX, "usdc": 1.0, "paid": "2026-12-04"}
+    check("a row with a verified $1 fee passes", v([_sub(fee=dict(fee))]) == [])
+    check("a fee under $1 is refused", any("below" in e for e in v([_sub(fee=dict(fee, usdc=0.5))])))
+    check("a fee with no real hash is refused", any("transaction hash" in e for e in v([_sub(fee=dict(fee, tx="0x12"))])))
+    check("one payment cannot pay for two checks",
+          any("one payment, one check" in e for e in v([_sub(fee=dict(fee)),
+                                                        _sub(host="b.example.com", issue=7, fee=dict(fee))])))
+    rows = [_sub(host="old.example.com", submitted="2026-09-01", issue=3),
+            _sub(host="paid.example.com", submitted="2026-12-04", issue=45, fee=dict(fee)),
+            _sub(host="done.example.com", submitted="2026-08-01", issue=1, status="checked",
+                 bought="2026-11-20", post="a-post", fee=dict(fee, tx="0x" + "cd" * 32))]
+    order = [r["host"] for r in submissions.public_rows(rows)]
+    check("a paid check still waiting goes to the front", order[0] == "paid.example.com")
+    check("a paid check already done keeps its place by date", order.index("done.example.com") < order.index("old.example.com"))
+    out = "".join(submissions.rows_html(rows))
+    check("the queue shows who paid the fee", "Paid $1 check fee" in out)
+    api = submissions.api_payload(rows, "https://whatagentsbuy.com", "2026-12-04")
+    check("the api states the fee and where to send it",
+          api["fee"]["usdc"] == 1.0 and api["fee"]["pay_to"] == submissions.PAY_TO)
+    check("the api marks the paid row", api["queue"][0].get("fee_paid", {}).get("tx") == _FEE_TX)
+
+
+def test_pinned_post_leads_the_homepage():
+    feed = json.load(open(os.path.join(HERE, "data", "feed.json")))
+    pinned = [p["id"] for p in feed if p.get("pinned")]
+    check("at most one pinned post", len(pinned) <= 1, ", ".join(pinned))
+    p = os.path.join(HERE, "public", "index.html")
+    if not pinned or not _built_after_code() or not os.path.exists(p) \
+            or os.path.getmtime(p) < os.path.getmtime(os.path.join(HERE, "data", "feed.json")):
+        return
+    home = open(p, errors="replace").read()
+    # 12/16/26: current commissioned checks come before the pinned post (Neil: "pin the commissioned checks to
+    # the top of the page so those cards show up first"). The pinned post is first among everything else.
+    import re
+    import submissions
+    cards = re.findall(r'<article class="post sum[^"]*"[^>]* id="([^"]+)"', home)
+    today = json.load(open(os.path.join(HERE, "public", "api", "submissions.json")))["generated"]
+    lead = submissions.lead_posts(submissions.load(), today)
+    check("the homepage opens with the current commissioned checks, newest first", cards[:len(lead)] == lead,
+          f"{cards[:4]} vs {lead}")
+    check("the pinned post is the first card after them", len(cards) > len(lead) and cards[len(lead)] == pinned[0],
+          str(cards[:5]))
+
+
+# --- shared payment addresses ----------------------------------------------------
+# 11/20/26: money is counted by address, and a row is named after ONE host. 392 of
+# 2,175 advertised addresses had more than one host, and the site said only "shared
+# wallet". These guard the count of hosts and names, and that the grouping never
+# joins two strangers on a generic word or splits one site across its deploy URLs.
+def test_name_families():
+    f = leaderboard.name_families
+    check("a brand domain and its deploy URL are one name",
+          len(f(["console.ax1.vc", "ax1-new.vercel.app"])) == 1)
+    check("staging deployments fold into the brand",
+          len(f(["blockrun.ai", "blockrun-staging-67f24c9-032909-vbsbhh.vercel.app",
+                 "blockrun-staging-89223f2-015602-vbsbhh.vercel.app"])) == 1)
+    check("subdomains of one domain are one name",
+          len(f(["attest.tollkit.dev", "chain.tollkit.dev", "data.tollkit.dev"])) == 1)
+    check("two different names stay two", len(f(["api.exa.ai", "api.aidress.ai"])) == 2)
+    check("generic words do not join strangers",
+          len(f(["api-gateway.vercel.app", "pay-gateway.onrender.com"])) == 2)
+    check("a deploy hash does not join strangers",
+          len(f(["alpha-67f24c9.vercel.app", "bravo-67f24c9.vercel.app"])) == 2)
+    check("four brands on one wallet count as four names",
+          len(f(["aiskills402.com", "402registry.com", "402cron.com", "402post.com"])) == 4)
+    check("the same host twice is one host", f(["a.example.com", "a.example.com"]) == [["a.example.com"]])
+    k = leaderboard._site_key
+    check("a platform tenant is keyed by its own label, not the platform",
+          k("alpha-omega.vercel.app") == "alpha-omega" and k("api.exa.ai") == "exa")
+    check("two-part TLDs and www are handled",
+          k("shop.example.co.uk") == "example" and k("www.blockchainiq.co") == "blockchainiq")
+
+
+def test_shared_address_fields():
+    origins = [{"origin": "console.ax1.vc", "payto": {"0xAAA": 3}},
+               {"origin": "ax1-new.vercel.app", "payto": {"0xaaa": 1}},
+               {"origin": "solo.example.com", "payto": {"0xbbb": 1}},
+               {"origin": "api.exa.ai", "payto_addresses": ["0xccc"]},
+               {"origin": "api.aidress.ai", "payto_addresses": ["0xccc"]}]
+    o = leaderboard._owners_from_origins(origins)
+    check("the row keeps the most brand-like host as its name", o["0xaaa"]["host"] == "console.ax1.vc")
+    check("the other host on the address is recorded", o["0xaaa"]["hosts"] == ["ax1-new.vercel.app"])
+    check("one site under two hostnames is one name", o["0xaaa"]["names"] == 1)
+    check("two different names on one address are counted as two", o["0xccc"]["names"] == 2)
+    check("an unshared address has no other hosts", o["0xbbb"]["hosts"] == [] and o["0xbbb"]["names"] == 1)
+    sf = leaderboard.shared_fields
+    check("an unshared row carries no shared fields",
+          sf(o["0xbbb"]) == {"shared_host_count": None, "shared_names": None, "shared_hosts": None})
+    check("a shared row counts this host too", sf(o["0xaaa"])["shared_host_count"] == 2)
+    check("a retired address with no meta carries no shared fields", sf({})["shared_host_count"] is None)
+    many = [{"origin": f"shop{i:02d}-brand.example{i:02d}.com", "payto": {"0xddd": 1}} for i in range(20)]
+    big = sf(leaderboard._owners_from_origins(many)["0xddd"])
+    check("the host list is capped but the count is the full number",
+          big["shared_host_count"] == 20 and len(big["shared_hosts"]) == leaderboard.SHARED_HOSTS_CAP)
+
+
+def test_shared_address_reaches_the_page_and_the_api():
+    """The label must explain itself where it appears, and the public JSON must carry the
+    same facts, or an agent reading the API still credits one host with the whole address."""
+    if not _built_after_code():
+        return
+    p = os.path.join(HERE, "public", "leaderboard", "index.html")
+    if os.path.exists(p):
+        t = open(p, errors="replace").read()
+        check("/leaderboard explains the shared label", "Shared by N hosts</b> means" in t)
+        check("/leaderboard no longer shows the bare old chip", ">shared wallet</span>" not in t)
+    a = os.path.join(HERE, "public", "api", "leaderboard.json")
+    if os.path.exists(a):
+        d = json.load(open(a))
+        check("leaderboard.json explains shared addresses", "shared_address_note" in d)
+        bad = [r["host"] for r in d["rows"]
+               if r.get("address_also_advertised_by") is not None and not (
+                   (r.get("address_shared_by_hosts") or 0) >= 2
+                   and len(r["address_also_advertised_by"]) <= (r["address_shared_by_hosts"] - 1)
+                   and r["host"] not in r["address_also_advertised_by"]
+                   and (r.get("address_site_names") or 0) >= 1)]
+        check("leaderboard.json shared-address fields are consistent", not bad, str(bad[:4]))
+
+
+# --- queue purchases (buy_queue.py) ------------------------------------------------
+# 11/20/26: the first purchases for sellers outside the CDP registry. Two rules carry
+# the weight: money moves only when the live 402 matches the price and address that
+# were approved, and a call served free is never filed as a paid test (Mekong answered
+# three calls on its trial quota that day; nothing left the wallet).
+def test_queue_buy_guards():
+    import buy_queue as B
+    item = {"id": "x", "url": "https://seller.example.com/api/thing", "price": 0.005,
+            "payto": "0xAbC0000000000000000000000000000000000001", "expect": ["a", "b"]}
+    ok = {"status": 402, "amount": 0.005, "payTo": "0xabc0000000000000000000000000000000000001"}
+    check("a matching live 402 may proceed", B.precheck(item, ok) is None)
+    check("a higher live price is refused", "price" in (B.precheck(item, {**ok, "amount": 0.05}) or ""))
+    check("a lower live price is refused too", "price" in (B.precheck(item, {**ok, "amount": 0.001}) or ""))
+    check("a different payment address is refused",
+          "address" in (B.precheck(item, {**ok, "payTo": "0xdef0000000000000000000000000000000000002"}) or ""))
+    check("a missing payment address is refused", "address" in (B.precheck(item, {**ok, "payTo": None}) or ""))
+    check("a non-402 response is refused", "402" in (B.precheck(item, {**ok, "status": 200}) or ""))
+    check("a 402 with no readable price is refused", "price" in (B.precheck(item, {**ok, "amount": None}) or ""))
+    check("the plan fits inside the run budget", sum(p["price"] for p in B.PLAN) <= B.BUDGET)
+    check("every planned purchase names a price and an address",
+          all(p["price"] > 0 and p["payto"].startswith("0x") and len(p["payto"]) == 42 for p in B.PLAN))
+    verdict = {"status": "delivered", "conforms": True, "missing": [], "extra": [], "why": "", "observed_schema": {"a": "string"}}
+    paid = B.to_conformance_row({"tx": "0x" + "a" * 64, "ok": True, "wallet_delta": 0.005, "call_id": "c_1"}, item, verdict)
+    check("a settled purchase files as a paid row",
+          paid and paid["paid"] is True and paid["free"] is False and paid["host"] == "seller.example.com"
+          and paid["promised"] == ["a", "b"] and paid["status"] == "delivered" and paid["charged"] == 0.005)
+    check("a call served free is never filed as a paid test",
+          B.to_conformance_row({"tx": None, "ok": True, "wallet_delta": 0.0}, item, verdict) is None)
+    check("a failed call is never filed",
+          B.to_conformance_row({"tx": "0x" + "b" * 64, "ok": False, "wallet_delta": 0.005}, item, verdict) is None)
+    tmp = os.path.join(tempfile.mkdtemp(), "queue_buys.json")
+    B.merge_row({"id": "one", "ts": "t1", "tx": "0x1"}, path=tmp)
+    doc = B.merge_row({"id": "two", "ts": "t2", "tx": None}, path=tmp)
+    check("results accumulate instead of overwriting", [r["id"] for r in doc["rows"]] == ["one", "two"])
+    check("a route with a transaction on record is not bought twice",
+          B.already_bought("one", doc) and not B.already_bought("two", doc))
+
+
+def test_seller_funded_demand_is_labelled_and_zeroed():
+    """12/5/26: api-xpay passed the shape score ("mixed", 65) while funding its own buyers. A seller
+    whose dollars on a measured day came mostly from wallets it funded FIRST is seller-funded in any
+    window holding that day, its score is 0, and the site and API say so."""
+    import leaderboard as L
+    d = tempfile.mkdtemp()
+    json.dump({"rows": [
+        {"seller": "0xAAA", "prefunded_share": 1.0, "funded_before": 4, "usdc_from_prefunded": 697.1},
+        {"seller": "0xbbb", "prefunded_share": 0.3, "funded_before": 1, "usdc_from_prefunded": 1.0}]},
+        open(os.path.join(d, "order_2026-12-03.json"), "w"))
+    json.dump({"rows": [{"seller": "0xaaa", "prefunded_share": 0.6, "funded_before": 2, "usdc_from_prefunded": 9.0}]},
+              open(os.path.join(d, "order_2026-12-04.json"), "w"))
+    sf = L.load_seller_funded(d)
+    w = L.seller_funded_in("0xaaa", ["2026-12-02", "2026-12-03", "2026-12-04"], sf)
+    check("seller-funded: the worst measured day in the window is carried",
+          w is not None and w["day"] == "2026-12-03" and w["share"] == 1.0 and w["wallets"] == 4)
+    check("seller-funded: a window without a flagged day is not labelled",
+          L.seller_funded_in("0xaaa", ["2026-12-01", "2026-12-02"], sf) is None)
+    check("seller-funded: under half from funded wallets is not labelled",
+          L.seller_funded_in("0xbbb", ["2026-12-03"], sf) is None)
+    check("seller-funded: address match ignores case", L.seller_funded_in("0xAaA", ["2026-12-04"], sf)["share"] == 0.6)
+    check("seller-funded: the threshold is half", L.SELLER_FUNDED_SHARE == 0.5)
+    src = open(os.path.join(HERE, "api", "mcp.js")).read()
+    check("seller-funded: check_before_paying warns about it", 'lb?.demand === "seller-funded"' in src)
+    if not _built_after_code():
+        return
+    lb = json.load(open(os.path.join(HERE, "data", "leaderboard.json")))
+    flagged = [r for w_ in lb["windows"].values() for r in w_["rows"] if r.get("demand") == "seller-funded"]
+    check("seller-funded rows score 0 and carry the day they were measured",
+          all(r.get("organic_score") in (0, None) and r.get("seller_funded", {}).get("day") for r in flagged))
+    page = open(os.path.join(HERE, "public", "grading", "index.html")).read()
+    check("/grading explains seller-funded", "seller-funded" in page)
+
+
+def test_paid_routes_are_advertised_only_when_they_are_switched_on():
+    """api/_routes.js is the one table of paid x402 routes. Two have their own handler files; the
+    rest are served by api/x402/_paid.js and are reachable only when the entry file
+    api/x402/[fn].js exists. The discovery files must name exactly the routes that would answer,
+    so a catalog can never be sent to a route that 404s, and the daily deploy cannot open a route
+    nobody switched on."""
+    src = open(os.path.join(HERE, "api", "_routes.js")).read()
+    table = json.loads(src.split("/*ROUTES-JSON-START*/")[1].split("/*ROUTES-JSON-END*/")[0])
+    names = [r["name"] for r in table]
+    check("paid routes: the table parses as strict JSON and names are unique", len(names) == len(set(names)) >= 2)
+    check("paid routes: every one has a price, a title, a description and names its free file",
+          all(0 < r["price"] <= 1 and r["title"] and len(r["description"]) > 40 and r["free"].startswith("/") for r in table))
+    # 12/16/26, Neil: "maybe raise the rates some of these are way too cheap", "like the minimum should be 1 cent
+    # IMO", "we have to reflect quality". The floor is a cent; the single-seller lookups sit on it because they
+    # are bought to protect one payment of about two cents.
+    check("paid routes: nothing sells for less than a cent", all(r["price"] >= 0.01 for r in table),
+          str([(r["name"], r["price"]) for r in table if r["price"] < 0.01]))
+    by = {r["name"]: r["price"] for r in table}
+    check("paid routes: whole lists cost more than one lookup, and the full file costs most",
+          by["bulk"] > by["preflight"] and by["flagged"] > by["service"] and by["file"] == max(v for k, v in by.items() if k != "check"))
+    svc = open(os.path.join(HERE, "api", "x402", "service.js")).read()
+    check("paid routes: service.js charges what the table says", f"const PRICE = {by['service']!r};" in svc, str(by["service"]))
+    st = open(os.path.join(HERE, "selftest_x402.py")).read()
+    check("paid routes: the self-test can reach every route but the $1 check",
+          '_r["price"] > 0.25' in st and max(v for k, v in by.items() if k != "check") <= 0.25 and f'{by["service"]!r}\n' in st)
+    check("paid routes: no dashes in the copy", not any(ch in r["title"] + r["description"] for r in table for ch in "\u2014\u2013"))
+    own = [r["name"] for r in table if r.get("own_file")]
+    check("paid routes: the two with their own files are service and check", sorted(own) == ["check", "service"])
+    check("paid routes: each own-file route has its file",
+          all(os.path.exists(os.path.join(HERE, "api", "x402", n + ".js")) for n in own))
+    check("paid routes: the shared handler starts with an underscore, so it is never a function by itself",
+          os.path.exists(os.path.join(HERE, "api", "x402", "_paid.js")))
+    live = os.path.exists(os.path.join(HERE, "api", "x402", "[fn].js"))
+    if live:
+        entry = open(os.path.join(HERE, "api", "x402", "[fn].js")).read()
+        check("paid routes: the entry file only hands over to the shared handler", "./_paid.js" in entry and "maxDuration" in entry)
+    b = open(os.path.join(HERE, "build.py")).read()
+    check("paid routes: build.py reads the same table and the same switch",
+          "ROUTES-JSON-START" in b and '"[fn].js"' in b and "X402_NEW_LIVE" in b)
+    if not _built_after_code():
+        return
+    # build.py runs this suite BEFORE it writes public/. Flipping the switch (adding or deleting the
+    # entry file changes the folder's mtime) or editing the table makes public/ stale until the build
+    # that is about to run, so judging the old pages here would abort the very build that fixes them.
+    stamp = os.path.getmtime(os.path.join(HERE, "public", "api", "leaderboard.json"))
+    if any(os.path.getmtime(os.path.join(HERE, "api", x)) > stamp for x in ("_routes.js", "x402")):
+        return
+    want = ["https://whatagentsbuy.com/x402/" + r["name"] for r in table if r.get("own_file") or live]
+    wk = json.load(open(os.path.join(HERE, "public", ".well-known", "x402")))
+    check("paid routes: /.well-known/x402 lists exactly the routes that answer", wk["resources"] == want,
+          f"{wk['resources']} vs {want}")
+    check("paid routes: every listed route has a priced detail row",
+          sorted(d["resource"] for d in wk["details"]) == sorted(want)
+          and all(d["accepts"][0]["payTo"] == "0xC533Bf5268A2F64aDDe58dcE380651f70Aa92D7A" for d in wk["details"]))
+    price = {"https://whatagentsbuy.com/x402/" + r["name"]: str(round(r["price"] * 1e6)) for r in table}
+    check("paid routes: the detail row quotes the table's price", all(d["accepts"][0]["amount"] == price[d["resource"]] for d in wk["details"]))
+    paths = json.load(open(os.path.join(HERE, "public", "openapi.json")))["paths"]
+    listed = sorted(k for k in paths if k.startswith("/x402/") and k != "/x402/menu")
+    check("paid routes: /openapi.json documents exactly the routes that answer", listed == sorted(w.split(".com")[1] for w in want),
+          f"{listed}")
+    page = open(os.path.join(HERE, "public", "api", "index.html")).read()
+    check("paid routes: the API page lists them only when they are on", ('id="paid"' in page) == live)
+    llms = open(os.path.join(HERE, "public", "llms.txt")).read()
+    check("paid routes: llms.txt names the menu only when they are on", ("/x402/menu" in llms) == live)
+
+
+def test_check_buys_nothing_dearer_than_the_cap():
+    """Neil, 12/14/26: "we should also say we dont check on sellers >$.1 or something right now", "so they
+    dont just use us to make money". A seller could pay the $1 fee and have us buy a $5 call from it. The
+    cap lives in submissions.MAX_TEST_USDC and api/x402/check.js; both must agree, the buy plan must obey
+    it, and every place that sells the check must say it."""
+    import re
+    import submissions as S
+    js = open(os.path.join(HERE, "api", "x402", "check.js")).read()
+    m = re.search(r"export const MAX_TEST = ([0-9.]+);", js)
+    check("cap: check.js and submissions.py hold the same number", bool(m) and float(m.group(1)) == S.MAX_TEST_USDC == 0.10)
+    check("cap: the paid route refuses a dearer host with a 400, before verify", js.index("cheapest > MAX_TEST") < js.index("await verify("))
+    check("cap: the queue API states it", "max_test_price_usdc" in open(os.path.join(HERE, "submissions.py")).read())
+    import buy_queue
+    dear = [i["id"] for i in buy_queue.PLAN if i["price"] > S.MAX_TEST_USDC]
+    check("cap: nothing in the buy plan costs more than the cap", not dear, f"{dear}")
+    check("cap: the agent tools say it", "$0.10 or less" in open(os.path.join(HERE, "api", "mcp.js")).read())
+    form = open(os.path.join(HERE, "public_repo", "issue_template", "seller-submission.yml")).read()
+    check("cap: the submission form says it twice (intro and the test field)", form.count("$0.10 or less") == 2)
+    if not _built_after_code():
+        return
+    for path, why in (("submit/index.html", "/submit"), ("index.html", "the homepage seller box"), ("llms.txt", "llms.txt")):
+        page = open(os.path.join(HERE, "public", path)).read()
+        check(f"cap: {why} says only test calls of $0.10 or less are bought", "$0.10 or less" in page)
+    wk = json.load(open(os.path.join(HERE, "public", ".well-known", "x402")))
+    d = [x for x in wk["details"] if x["resource"].endswith("/x402/check")][0]
+    check("cap: the discovery file says it on the check", "$0.10 or less" in d["description"])
+    subs = json.load(open(os.path.join(HERE, "public", "api", "submissions.json")))
+    check("cap: /api/submissions.json carries the number", subs["fee"].get("max_test_price_usdc") == 0.10)
+
+
+def test_fees_small_sales_reach_neil_and_dust_never_does():
+    """Neil, 12/14/26: "you email me whenever i get a payment right". Until then the watch saw only
+    transfers of $1 and up, so the first outside sale of the $0.001 lookup (12/11) reached nobody.
+    A sale is a transfer under the fee that our own server logged after settling it. Dust and
+    address-poisoning transfers into the wallet must never read as one."""
+    import fees as F
+    me = F.PAY_TO
+    tx = lambda c: "0x" + c * 64
+    row = lambda tool, t, asked="", status="paid": {"tool": tool, "status": status, "ts": "2026-12-14T18:52:50",
+                                                     "task": f"tx:{t}|payer:0xbuyer|asked:{asked}"}
+    check("sales: a paid route row parses to its route, transaction and question",
+          F.parse_sale(row("paid_top", tx("a"), "by=real_demand")) ==
+          {"tx": tx("a"), "route": "top", "asked": "by=real_demand", "ts": "2026-12-14T18:52:50", "via": ""})
+    cb = F.parse_sale({"tool": "paid_find", "status": "paid", "ts": "t", "task": f"tx:{tx('a')}|payer:0xbuyer|via:cdp|asked:task=a|b:c"})
+    check("sales: a row names the facilitator that settled it, and the question still survives whole",
+          cb["via"] == "cdp" and cb["asked"] == "task=a|b:c" and cb["route"] == "find")
+    s1, _ = F.sales_from([{"tx": tx("a"), "usdc": 0.005, "payer": "0xbuyer", "block": 1}], [cb], {"find": 0.005})
+    for x in s1:
+        x["when"] = "2026-12-16 12:00 UTC"
+    _, cb_body = F.sales_email(s1, [])
+    check("sales email: a sale settled through Coinbase says the registry should list the route",
+          "settled through Coinbase" in cb_body and "within about 15 minutes" in cb_body)
+    check("sales: a question holding a pipe or a colon survives", F.parse_sale(row("paid_find", tx("a"), "task=a|b:c"))["asked"] == "task=a|b:c")
+    check("sales: a $1 check order is not a route sale (the fee path owns it)", F.parse_sale(row("paid_check", tx("a"))) is None)
+    check("sales: a row that never settled is not a sale", F.parse_sale(row("paid_top", tx("a"), status="pending")) is None)
+    check("sales: a tool call is not a sale", F.parse_sale({"tool": "find_api", "status": "ok", "task": "x"}) is None)
+    check("sales: a row without a real transaction is not a sale", F.parse_sale(row("paid_top", "0x123")) is None)
+
+    prices = {"service": 0.001, "top": 0.005, "file": 0.05, "check": 1.0}
+    T = lambda t, usdc, payer="0xbuyer": {"tx": t, "usdc": usdc, "payer": payer, "block": 1}
+    logged = [F.parse_sale(row("paid_top", tx("a"), "by=revenue"))]
+    sales, other = F.sales_from([T(tx("a"), 0.005), T(tx("b"), 0.001), T(tx("c"), 0.000001), T(tx("d"), 0.0042),
+                                 T(tx("e"), 0.005, me), T(tx("f"), 1.0), T(tx("9"), 25.0)], logged, prices)
+    by = {x["tx"]: x for x in sales}
+    check("sales: a logged sale carries its route and what was asked",
+          by[tx("a")]["route"] == "top" and by[tx("a")]["asked"] == "by=revenue" and by[tx("a")]["logged"] is True)
+    check("sales: an unlogged transfer at exactly a route's price is still reported, marked unlogged",
+          by[tx("b")]["logged"] is False and by[tx("b")]["could_be"] == ["service"])
+    check("sales: dust and odd amounts are never sales", [o["tx"] for o in other] == [tx("c"), tx("d")] and len(sales) == 2)
+    check("sales: our own self-test is not a sale", tx("e") not in by and tx("e") not in [o["tx"] for o in other])
+    check("sales: $1 and up belongs to the fee watch, not here", tx("f") not in by and tx("9") not in by)
+    check("sales: nothing to report is nothing", F.sales_from([], logged, prices) == ([], []))
+
+    for x in sales:
+        x["when"] = "2026-12-14 18:52 UTC"
+    subject, body = F.sales_email(sales, other, total_before=1, as_of="2026-12-14 19:00")
+    check("sales email: the subject says how many, how much and which routes",
+          subject == "What Agents Buy: 2 sales on the paid routes ($0.006): route not logged, top", subject)
+    check("sales email: it names the route, the question, the transaction and the running count",
+          "/x402/top" in body and "by=revenue" in body and f"basescan.org/tx/{tx('a')}" in body and "including these: 3" in body)
+    check("sales email: dust is mentioned and not counted", "not counted as sales: 2 other small transfers" in body)
+    check("sales email: readable on a phone, with a data stamp, and no address baked in",
+          "max-width:560px" in body and "Data as of 2026-12-14 19:00 UTC" in body and "@" not in subject + body)
+    check("sales email: no dashes", not any(ch in subject + body for ch in "\u2014\u2013"))
+    one, _ = F.sales_email(sales[:1], [])
+    check("sales email: one sale reads as one", one.startswith("What Agents Buy: 1 sale on the paid routes ($0.005): top"))
+
+    src = open(os.path.join(HERE, "fees.py")).read()
+    check("sales: the watch reads every transfer in ONE scan and splits it", "incoming(start, head, min_usdc=0)" in src)
+    check("sales: a sale that could not be emailed is read again, not skipped", 'if advance:' in src and 'state["last_block"] = head' in src)
+    check("sales: the recipient still comes only from the environment", src.count('os.environ.get("ALERT_TO"') == 2 and "@gmail" not in src)
+    got = F.route_prices()
+    check("sales: prices come from the one route table", got.get("service") == 0.01 and got.get("check") == 1.0 and len(got) >= 13)
+
+
+# --- 12/16/26: the four things a paid check now is ---------------------------------------
+# Neil, the day the first check was ordered on the site: "1-4 sound great to implement". (1) a result
+# worth showing, with a line and a badge; (2) same-day turnaround; (3) renewal, because a check is a
+# snapshot of one day; (4) the fee buys the check and never the grade.
+_SITE_FEE = {"tx": "0x" + "5e" * 32, "usdc": 1.0, "paid": "2026-12-16"}
+
+
+def test_site_orders_and_turnaround():
+    import submissions as S
+    v = S.validate
+    order = _sub(via="site", issue=None, submitted="2026-12-16", status="bought", bought="2026-12-16",
+                 ordered_at="2026-12-16T10:03:49Z", bought_at="2026-12-16T13:26:32Z", fee=dict(_SITE_FEE))
+    check("site order: a paid order placed on the site is publishable without a GitHub thread", v([order]) == [])
+    check("site order: without its fee it is refused, because the order IS a payment",
+          any("needs its fee" in e for e in v([_sub(via="site", issue=None)])))
+    check("site order: a private message is still refused", any("private channel" in e for e in v([_sub(via="email", issue=None)])))
+    check("turnaround: paid 10:03:49, bought 13:26:32 is 3 h 23 min",
+          S.turnaround_hours(order) == 3.38 and S.span(S.turnaround_hours(order)) == "3 h 23 min", str(S.turnaround_hours(order)))
+    check("turnaround: unknown when either time is missing", S.turnaround_hours(_sub()) is None
+          and S.turnaround_hours(_sub(ordered_at="2026-12-16T10:03:49Z")) is None)
+    check("turnaround: a time that is not a UTC timestamp is refused",
+          any("not a UTC timestamp" in e for e in v([dict(order, ordered_at="12/16 10am")])))
+    check("turnaround: a timestamp with no zone is refused", any("not a UTC timestamp" in e for e in v([dict(order, bought_at="2026-12-16T13:26:32")])))
+    check("turnaround: bought before ordered is refused",
+          any("before ordered_at" in e for e in v([dict(order, bought_at="2026-12-16T09:00:00Z")])))
+    check("turnaround: spans read like a sentence", [S.span(0.5), S.span(2), S.span(26.5), S.span(72)] == ["30 min", "2 h", "26 h 30 min", "3 days"])
+    out = S.rows_html([order])[0]
+    check("site order: the queue says where it came from and how fast it was bought",
+          "ordered on the site" in out and "Bought 3 h 23 min after the order" in out and "Paid $1 check fee" in out)
+    api = S.api_payload([order, _sub(host="gh.example.com", fee={"tx": _FEE_TX, "usdc": 1.0, "paid": "2026-12-04"})],
+                        "https://whatagentsbuy.com", "2026-12-16")
+    site_row = next(q for q in api["queue"] if q["hosts"] == ["seller.example.com"])
+    gh_row = next(q for q in api["queue"] if q["hosts"] == ["gh.example.com"])
+    check("site order: the public file leaves out the fee transaction, and with it the paying wallet",
+          site_row["fee_paid"] == {"usdc": 1.0, "paid": "2026-12-16"} and site_row["via"] == "site"
+          and _SITE_FEE["tx"] not in json.dumps(api))
+    check("site order: a seller who posted its own hash on GitHub still has it shown", gh_row["fee_paid"]["tx"] == _FEE_TX)
+    check("turnaround: the public file carries both times and the hours between",
+          site_row["ordered_at"] == "2026-12-16T10:03:49Z" and site_row["turnaround_hours"] == 3.38)
+    check("turnaround: the aim is stated as an aim, next to what was measured",
+          "aim is the same day" in api["turnaround"]["aim"] and "not a guarantee" in api["turnaround"]["aim"]
+          and api["turnaround"]["measured"] == 1 and api["turnaround"]["last_hours"] == 3.38)
+    check("turnaround: with nothing measured it says so and promises nothing",
+          S.turnaround_stats([_sub()]) == {"measured": 0, "last_hours": None, "longest_hours": None})
+
+
+def test_a_check_is_dated_and_renewable():
+    import submissions as S
+    v = S.validate
+    site = "https://whatagentsbuy.com"
+    done = _sub(host="done.example.com", status="checked", bought="2026-11-16", post="a-post")
+    check("renewal: thirty days is the line", S.FRESH_DAYS == 30)
+    check("renewal: a check is current through day 30 and out of date on day 31",
+          S.is_current(done, "2026-12-16") and not S.is_current(done, "2026-12-17")
+          and S.age_days(done, "2026-12-16") == 30 and S.current_until(done) == "2026-12-16")
+    check("renewal: a service never checked has no age", S.age_days(_sub(), "2026-12-16") is None and not S.is_current(_sub(), "2026-12-16"))
+    check("renewal: a purchase whose write-up is pending is not a published check yet",
+          not S.has_result(_sub(status="bought", bought="2026-12-16")) and S.age_days(_sub(status="bought", bought="2026-12-16"), "2026-12-16") is None)
+    old = S.rows_html([done], today="2026-12-17")[0]
+    check("renewal: an old check says it is old, and keeps its result link",
+          "More than 30 days old" in old and '<a href="/p/a-post">' in old)
+    check("renewal: a current check carries no such label", "days old" not in S.rows_html([done], today="2026-12-16")[0])
+    q = S.api_payload([done], site, "2026-12-17", page_hosts={"done.example.com"})["queue"][0]
+    check("renewal: the public file says how old the check is, that it lapsed, and how to order another",
+          q["checked_days_ago"] == 31 and q["current"] is False and q["current_until"] == "2026-12-16"
+          and q["recheck"] == f"{site}/x402/check?host=done.example.com")
+    api = S.api_payload([done], site, "2026-12-17")
+    check("renewal: the rule is published with the number in it",
+          api["renewal"]["fresh_days"] == 30 and "marked out of date" in api["renewal"]["how"]
+          and "never removed" in api["renewal"]["how"] and "/x402/check?host=" in api["renewal"]["order"])
+    # a re-check: the service goes back in the queue with its new fee, and the old result stays on the row
+    again = _sub(host="done.example.com", submitted="2026-12-20", fee=dict(_SITE_FEE, paid="2026-12-20"),
+                 earlier=[{"bought": "2026-11-16", "post": "a-post"}])
+    check("re-check: a queued row may carry its earlier check", v([again]) == [])
+    check("re-check: the old result is still the service's result while the new one waits",
+          S.has_result(again) and S.age_days(again, "2026-12-20") == 34)
+    row = S.rows_html([again], today="2026-12-20")[0]
+    check("re-check: the queue marks it as one", "Re-check" in row and "In the queue" in row)
+    q = S.api_payload([again], site, "2026-12-20", page_hosts={"done.example.com"})["queue"][0]
+    check("re-check: the page and the cite line stay up while it waits",
+          q["page"] == f"{site}/s/done.example.com" and "cite" in q and q["earlier"] == [{"bought": "2026-11-16", "result": f"{site}/p/a-post"}])
+    after = dict(again, status="checked", bought="2026-12-20", post="b-post")
+    check("re-check: once posted, the new check is the current one and the old one is history",
+          v([after]) == [] and [c["bought"] for c in S.checks_of(after)] == ["2026-12-20", "2026-11-16"]
+          and S.is_current(after, "2026-12-21"))
+    check("re-check: an earlier check needs its date", any("'bought' date" in e for e in v([dict(again, earlier=[{"post": "a-post"}])])))
+    check("re-check: an earlier check needs the post that carries it", any("post that carries" in e for e in v([dict(again, earlier=[{"bought": "2026-11-16"}])])))
+    check("re-check: an earlier check cannot be dated after the current one",
+          any("dated before the current one" in e for e in v([dict(after, earlier=[{"bought": "2026-12-25", "post": "a-post"}])])))
+    check("re-check: earlier must be a list", any("list of past checks" in e for e in v([dict(again, earlier="a-post")])))
+    check("re-check: one payment still pays for one check, across old and new",
+          any("one payment, one check" in e for e in v([dict(again, earlier=[{"bought": "2026-11-16", "post": "a-post", "fee": dict(_SITE_FEE)}])])))
+
+
+def test_the_badge_shows_a_date_and_never_a_verdict():
+    import re
+    import submissions as S
+    site = "https://whatagentsbuy.com"
+    done = _sub(host="done.example.com", status="checked", bought="2026-12-04", post="a-post")
+    svg = S.badge_svg(done, "2026-12-16")
+    check("badge: it is an image that names the site and the date of the check",
+          svg.startswith("<svg ") and "What Agents Buy" in svg and "checked Dec 4, 2026" in svg and svg.endswith("</svg>"))
+    words = re.sub(r"<[^>]+>", " ", svg).lower()
+    check("badge: it carries no grade, no pass and no praise",
+          not re.search(r"\b(a\+?|b|c|d|f|pass|passed|verified|approved|trusted|certified|safe|good)\b", words.replace("what agents buy", "")), words)
+    check("badge: a current check is blue", "#2f5fd0" in svg and "#8a8f98" not in svg)
+    stale = S.badge_svg(done, "2027-01-20")
+    check("badge: an old check turns grey and says so", "#8a8f98" in stale and "over 30 days ago" in stale and "#2f5fd0" not in stale)
+    # 12/16/26, Neil: "a gold box or something around the ones that paid ... with cachet". Gold says a check was
+    # paid for and is current. It is the same gold whatever the check found, and it lapses with the check.
+    paid = dict(done, fee=dict(_SITE_FEE))
+    gsvg = S.badge_svg(paid, "2026-12-16")
+    check("gold badge: a check someone paid for is gold and says commissioned",
+          "#d4a72c" in gsvg and "commissioned check Dec 4, 2026" in gsvg and "#2f5fd0" not in gsvg)
+    check("gold badge: it still carries no grade, no pass and no praise",
+          not re.search(r"\b(a\+?|b|c|d|f|pass|passed|verified|approved|trusted|certified|safe|good|best|top)\b",
+                        re.sub(r"<[^>]+>", " ", gsvg).lower().replace("what agents buy", "")))
+    check("gold badge: a check nobody paid for stays blue", "#d4a72c" not in svg and "commissioned" not in svg)
+    check("gold badge: gold lapses with the check, so it has to be renewed",
+          "#d4a72c" not in S.badge_svg(paid, "2027-01-20") and "#8a8f98" in S.badge_svg(paid, "2027-01-20"))
+    check("badge: nothing is shown before a result is posted",
+          S.badge_svg(_sub(), "2026-12-16") is None and S.badge_svg(_sub(status="bought", bought="2026-12-16"), "2026-12-16") is None)
+    check("badge: a re-check waiting in the queue keeps the old dated badge",
+          "checked Dec 4, 2026" in S.badge_svg(_sub(host="done.example.com", earlier=[{"bought": "2026-12-04", "post": "a-post"}]), "2026-12-16"))
+    emb = S.badge_embeds("done.example.com", site)
+    check("badge: both snippets link the image to the result page",
+          emb["markdown"] == f"[![Checked by What Agents Buy]({site}/badge/done.example.com.svg)]({site}/s/done.example.com)"
+          and f'href="{site}/s/done.example.com"' in emb["html"] and f'src="{site}/badge/done.example.com.svg"' in emb["html"])
+    with_badge = S.api_payload([done], site, "2026-12-16", page_hosts={"done.example.com"}, badge_hosts={"done.example.com"})["queue"][0]
+    without = S.api_payload([done], site, "2026-12-16", page_hosts={"done.example.com"})["queue"][0]
+    check("badge: the public file names a badge only when the file was written",
+          with_badge["badge"] == f"{site}/badge/done.example.com.svg" and "badge" not in without)
+    check("badge: a host name cannot break out of the image", "<script" not in S.badge_svg(dict(done, host='x"><script>'), "2026-12-16"))
+
+
+def test_the_fee_buys_the_check_and_never_the_grade():
+    """The line the whole site stands on. Held three ways: nothing that grades or ranks reads who paid;
+    the rules are the same words everywhere the check is sold; and paying changes the order of the
+    waiting line and nothing else."""
+    import re
+    import submissions as S
+    graders = ["leaderboard.py", "preflight.py", "regrade.py", "regrade_verified.py", "grade_candidates.py",
+               "conform.py", "lab.py", "promote_verified.py", "receipts.py", "categorize.py", "market.py",
+               "reconcile_charged.py"]
+    for f in graders:
+        src = open(os.path.join(HERE, f)).read()
+        hit = re.search(r"import fees|import submissions|fees\.json|submissions\.json|sales\.json|check fee", src)
+        check(f"independence: {f} never reads who paid", hit is None, hit.group(0) if hit else "")
+    check("independence: four rules, the first being the fee line", len(S.INDEPENDENCE) == 4
+          and S.INDEPENDENCE[0] == "The fee pays for the check, never for the grade.")
+    js = open(os.path.join(HERE, "api", "x402", "check.js")).read()
+    for rule in S.INDEPENDENCE:
+        check(f"independence: the paid route states it word for word: {rule[:38]}", rule in js)
+    m = re.search(r"export const FRESH_DAYS = (\d+);", js)
+    check("renewal: the paid route and the queue hold the same number of days", bool(m) and int(m.group(1)) == S.FRESH_DAYS)
+    check("turnaround: the paid route no longer says to allow a few days", "few days" not in js and "The aim is the same day" in js)
+    api = S.api_payload([], "https://whatagentsbuy.com", "2026-12-16")
+    check("independence: the queue file carries the rules", api["independence"] == S.INDEPENDENCE)
+    # paying moves a WAITING row forward and changes nothing about a result
+    fee = dict(_SITE_FEE)
+    a = _sub(host="a.example.com", status="checked", bought="2026-12-04", post="a-post")
+    b = dict(a, fee=fee)
+    strip = lambda q: {k: x for k, x in q.items() if k not in ("fee_paid", "commissioned")}
+    qa = S.api_payload([a], "https://whatagentsbuy.com", "2026-12-16", page_hosts={"a.example.com"})["queue"][0]
+    qb = S.api_payload([b], "https://whatagentsbuy.com", "2026-12-16", page_hosts={"a.example.com"})["queue"][0]
+    check("independence: a paid result and a free one read the same, apart from saying the fee was paid", strip(qa) == strip(qb))
+    mark = '<br><span class="goldtag">Commissioned</span><small>Paid $1 check fee</small>'
+    check("independence: a paid row differs from a free one only by its gold mark",
+          mark in S.rows_html([b])[0]
+          and S.rows_html([a])[0] == S.rows_html([b])[0].replace(mark, "").replace('<tr class="goldrow">', "<tr>"))
+    check("independence: the rule names the gold mark and says what it cannot do",
+          "marks it in gold as a commissioned check" in S.INDEPENDENCE[3] and S.INDEPENDENCE[3].endswith("not the result."))
+    check("gold: the note says gold is not a verdict", "says nothing about how the check went" in S.GOLD_NOTE
+          and "a result that finds a fault wears it too" in S.GOLD_NOTE and api["commissioned"] == S.GOLD_NOTE)
+    check("gold: the public file marks a paid row and never a free one", qb.get("commissioned") is True and "commissioned" not in qa)
+    solo = _sub(host="solo.example.com", status="checked", bought="2026-12-16", post="solo-post", fee=fee)
+    mixed = [_sub(host="m1.example.com", status="checked", bought="2026-12-04", post="mixed-post", fee=dict(fee, tx="0x" + "7a" * 32)),
+             _sub(host="m2.example.com", status="checked", bought="2026-12-04", post="mixed-post", issue=6)]
+    check("gold: a post is gold only when every service it reports was paid for",
+          S.gold_posts([solo] + mixed + [a]) == {"solo-post"})
+    check("gold: an earlier paid check keeps its post gold after a re-check",
+          S.gold_posts([_sub(host="solo.example.com", earlier=[{"bought": "2026-12-16", "post": "solo-post", "fee": fee}])]) == {"solo-post"})
+
+
+def test_fees_same_day_prep_and_the_one_reminder():
+    import datetime
+    import submissions as S
+    import fees as F
+    latest = {"date": "2026-12-16", "origins": [{"origin": "shop.example.com", "service": "Shop", "checked": [
+        {"url": "https://shop.example.com/big", "method": "POST", "status": 402, "live_amount": 0.5, "live_payto": "0xAA"},
+        {"url": "https://shop.example.com/ping", "method": "GET", "status": 402, "live_amount": 0.01, "live_payto": "0xAA"},
+        {"url": "https://shop.example.com/cap", "method": "GET", "status": 402, "live_amount": None, "adv_amount": 0.1, "live_payto": "0xAA"},
+        {"url": "https://shop.example.com/free", "method": "GET", "status": 200, "live_amount": None},
+        {"url": "https://shop.example.com/dead", "method": "GET", "status": 500, "live_amount": 0.02}]}]}
+    p = F.order_prep("shop.example.com", latest)
+    check("prep: the paid routes, cheapest first, with what a check may buy",
+          [(r["url"].rsplit("/", 1)[1], r["usdc"], r["buyable"]) for r in p["routes"]] == [("ping", 0.01, True), ("cap", 0.1, True), ("big", 0.5, False)]
+          and p["buyable"] == 2 and p["known"] and p["as_of"] == "2026-12-16" and p["paytos"] == ["0xaa"])
+    check("prep: a service the probe never saw is said to be unknown", F.order_prep("nobody.example.com", latest) ==
+          {"known": False, "as_of": "2026-12-16", "routes": [], "buyable": 0})
+    check("prep: a missing probe file is not an error", F.order_prep("shop.example.com", None)["known"] is False)
+    html_ = F.prep_html("shop.example.com", latest, [], "2026-12-16")
+    check("prep: the alert lists the calls and the cap", "https://shop.example.com/ping" in html_ and "$0.01" in html_
+          and "over the $0.10 cap, not bought" in html_ and "2 of 3 cost $0.10 or less" in html_)
+    done = _sub(host="shop.example.com", status="checked", bought="2026-11-20", post="a-post")
+    again = F.prep_html("shop.example.com", latest, [done], "2026-12-16")
+    check("prep: an order for a service already checked is called a re-check, with its age",
+          "This is a re-check" in again and "2026-11-20" in again and "26 days ago" in again and "earlier result stays up" in again)
+    check("prep: a first check is not called a re-check", "re-check" not in html_ and F.earlier_check("shop.example.com", [_sub(host="shop.example.com")]) is None)
+    check("prep: a broken input never stops the alert", "could not be read" in F.prep_html("shop.example.com", {"origins": [{"origin": "shop.example.com", "checked": [None]}]}, [], "2026-12-16"))
+
+    T = lambda h, m=0: datetime.datetime(2026, 12, 16, h, m, tzinfo=datetime.timezone.utc)
+    tx, tx2 = "0x" + "5e" * 32, "0x" + "6f" * 32
+    pay = {tx: {"ok": True, "host": "shop.example.com", "usdc": 1.0, "first_seen": "2026-12-16T10:29:54+00:00"},
+           tx2: {"ok": True, "usdc": 1.0, "first_seen": "2026-12-10T19:52:24+00:00"},
+           "0x" + "00" * 32: {"ok": False, "host": "fake.example.com", "first_seen": "2026-12-03T19:00:16+00:00"}}
+    check("reminder: twelve hours is the line", S.OVERDUE_HOURS == 12)
+    check("reminder: nothing before twelve hours", F.overdue(pay, [], T(22, 0)) == [])
+    late = F.overdue(pay, [], T(22, 30))
+    check("reminder: after twelve hours an unbought paid order is overdue",
+          [(o["host"], o["tx"], o["hours"]) for o in late] == [("shop.example.com", tx, 12.0)])
+    check("reminder: a payment that names no service, or never arrived, is not an order", len(late) == 1)
+    fee = {"tx": tx, "usdc": 1.0, "paid": "2026-12-16"}
+    check("reminder: a row still waiting does not settle it", len(F.overdue(pay, [_sub(host="shop.example.com", fee=fee)], T(23))) == 1)
+    for status, extra in (("bought", {"bought": "2026-12-16"}), ("blocked", {}), ("withdrawn", {})):
+        check(f"reminder: a row marked {status} settles it", F.overdue(pay, [_sub(host="shop.example.com", status=status, fee=fee, **extra)], T(23)) == [])
+    check("reminder: a fee that paid for an earlier check is long settled",
+          F.overdue(pay, [_sub(host="shop.example.com", earlier=[{"bought": "2026-12-16", "post": "a-post", "fee": fee}])], T(23)) == [])
+    subject, body = F.overdue_email(late)
+    check("reminder: the email names the service and how long it has waited",
+          subject == "What Agents Buy: 1 paid check still not bought (shop.example.com)" and "paid 12 h ago" in body
+          and "only reminder" in body and f"basescan.org/tx/{tx}" in body)
+    check("reminder: phone width, no address, no dashes", "max-width:560px" in body and "@" not in subject + body
+          and not any(ch in subject + body for ch in "—–"))
+    src = open(os.path.join(HERE, "fees.py")).read()
+    check("reminder: one per order, remembered across runs", 'state["reminded"] = sorted(reminded)' in src and "if o[\"tx\"] not in reminded" in src)
+    check("reminder: a reminder that could not be sent is tried again", "if late and _send(*overdue_email(late)):" in src)
+
+
+def test_built_pages_show_dated_checks_badges_and_the_rules():
+    """After a build: every service with a published check has its badge file and a page that offers it,
+    the queue file names only badges that exist, and /submit and llms.txt say the aim, the renewal rule
+    and the rules the fee cannot bend."""
+    if not _built_after_code():
+        return
+    import submissions as S
+    pub = lambda *p: os.path.join(HERE, "public", *p)
+    sub_page = pub("submit", "index.html")
+    if not os.path.exists(sub_page) or os.path.getmtime(sub_page) < max(
+            os.path.getmtime(S.PATH), os.path.getmtime(os.path.join(HERE, "submissions.py"))):
+        return      # the queue or its code changed after the last build; tests run BEFORE the build
+    t = open(sub_page, errors="replace").read()
+    plain = html.unescape(t)
+    check("built: /submit states the same-day aim as an aim", "the aim is the same day" in plain and "not a guarantee" in plain)
+    check("built: /submit says a check is a snapshot that goes out of date and is never removed",
+          "A check is a snapshot of one day" in plain and "never removed" in plain)
+    for rule in S.INDEPENDENCE[1:]:
+        check(f"built: /submit prints the rule: {rule[:40]}", rule in plain)
+    rows = S.load()
+    stats = S.turnaround_stats(rows)
+    if stats["measured"]:
+        check("built: /submit shows what the last paid check actually took",
+              f"The last paid check was bought {S.span(stats['last_hours'])} after it was ordered." in plain)
+    llms = open(pub("llms.txt"), errors="replace").read()
+    check("built: llms.txt carries the aim and the renewal rule", S.TURNAROUND_NOTE in llms and S.RENEW_NOTE in llms)
+    api = json.load(open(pub("api", "submissions.json")))
+    check("built: the queue file carries the rules, the renewal rule and the measured turnaround",
+          api.get("independence") == S.INDEPENDENCE and api.get("renewal", {}).get("fresh_days") == S.FRESH_DAYS
+          and api.get("turnaround", {}).get("measured") == stats["measured"])
+    today = api["generated"]
+    badged = 0
+    for q in api["queue"]:
+        if not q.get("badge"):
+            continue
+        badged += 1
+        host = q["badge"].rsplit("/badge/", 1)[1][:-4]
+        f = pub("badge", host + ".svg")
+        check(f"built: the badge for {host} exists", os.path.exists(f))
+        if not os.path.exists(f):
+            continue
+        svg = open(f).read()
+        row = next(r for r in rows if host in [r["host"]] + list(r.get("also") or []))
+        check(f"built: {host}'s badge is the dated one and nothing else", svg == S.badge_svg(row, today))
+        page = open(pub("s", host, "index.html"), errors="replace").read()
+        check(f"built: {host}'s page offers the badge and the one-call re-check",
+              html.escape(S.badge_embeds(host, "https://whatagentsbuy.com")["markdown"]) in page
+              and f"/x402/check?host={host}" in page and "Checked " in page)
+    check("built: at least one checked service has a badge", badged > 0)
+    listed = {q["badge"].rsplit("/badge/", 1)[1] for q in api["queue"] if q.get("badge")}
+    on_disk = set(os.listdir(pub("badge"))) if os.path.isdir(pub("badge")) else set()
+    check("built: no badge lingers for a service without a published check", on_disk == listed, str(sorted(on_disk ^ listed))[:200])
+    gold_rows = [r for r in rows if r.get("fee")]
+    for r in gold_rows:
+        check(f"built: the queue shows {r['host']} in gold", 'class="goldrow"' in t and "Commissioned" in t)
+        sp = pub("s", r["host"], "index.html")
+        if os.path.exists(sp):
+            page = open(sp, errors="replace").read()
+            check(f"built: {r['host']}'s page opens with the gold box and says gold is not a verdict",
+                  'class="goldbox"' in page and "Commissioned check" in page
+                  and "It says nothing about how the check went" in html.unescape(page))
+            posted = S.posted_checks(r)
+            feed = {p["id"]: p for p in json.load(open(os.path.join(HERE, "data", "feed.json")))}
+            post = feed.get(posted[0].get("post")) if posted else None
+            if post:
+                check(f"built: {r['host']}'s gold cell carries the write-up: headline, opening, figures, button",
+                      html.escape(post["title"]) in page and html.escape(post["lede"]) in page
+                      and 'class="goldstat"' in page and f'class="goldbtn" href="/p/{post["id"]}"' in page)
+                check(f"built: /submit shows {r['host']}'s commissioned check as an example",
+                      'class="goldgrid"' in t and f'class="goldbtn" href="/p/{post["id"]}"' in t)
+    for pid in S.gold_posts(rows):
+        pp = pub("p", pid, "index.html")
+        if os.path.exists(pp):
+            check(f"built: the post {pid} wears the gold frame", 'class="post gold"' in open(pp, errors="replace").read()
+                  or 'class="post pay gold"' in open(pp, errors="replace").read())
+    plain_sub = html.unescape(t)
+    check("built: /submit explains the gold mark", S.GOLD_NOTE in plain_sub)
+    free_page = next((pub("s", r["host"], "index.html") for r in rows if not r.get("fee") and S.has_result(r)
+                      and os.path.exists(pub("s", r["host"], "index.html"))), None)
+    if free_page:
+        check("built: a service nobody paid for has no gold box", 'class="goldbox"' not in open(free_page, errors="replace").read())
+    site_rows = [q for q in api["queue"] if q.get("via") == "site"]
+    check("built: an order placed on the site never shows its fee transaction", all("tx" not in q.get("fee_paid", {}) for q in site_rows))
+
+
+def test_the_bot_names_itself_and_the_daily_job_does_not_wait_in_line():
+    """12/16/26. Three things found when the daily job was timed. The crawler that touches about 12,000 services
+    a day named an old address; the registry was downloaded twice at 100 entries a request; and three downloads
+    that depend on nothing else waited behind the Base sweep."""
+    import re
+    import probe, fetch_registry, whatsnew
+    ua = probe.UA["User-Agent"]
+    check("bot: the crawler's name tag names this site and its own page",
+          "whatagentsbuy.com/bot" in ua and "touchstone" not in ua and "neilkpatel" not in ua, ua)
+    check("bot: it still says it is a review bot", "review-bot" in ua)
+    check("bot: when its own page is not live the tag names the front page, never a missing page",
+          "whatagentsbuy.com)" in probe.UA_HOME and "/bot" not in probe.UA_HOME and "review-bot" in probe.UA_HOME
+          and "name_the_bot_page_only_if_it_is_live()" in open(os.path.join(HERE, "probe.py")).read().split("def main():")[1][:200])
+    post = open(os.path.join(HERE, "post.py")).read()
+    check("deploy: the post tool never packs the project into an archive (it took the private data folder with it)",
+          '"--archive=tgz"' not in post)
+    ignore = open(os.path.join(HERE, ".vercelignore")).read().split()
+    check("deploy: the data and captures folders are kept out of every deploy", "/data/" in ignore and "/captures/" in ignore)
+    check("registry: both downloads ask for 1,000 entries a request", fetch_registry.PAGE == 1000 and whatsnew.PAGE == 1000)
+    check("registry: the backstop cap is far above the registry's size", fetch_registry.MAX_OFFSET >= 200000)
+    src = open(os.path.join(HERE, "fetch_registry.py")).read()
+    check("registry: the snapshot is moved into place whole", 'os.replace(out + ".tmp", out)' in src)
+    check("sellers: the seller list is moved into place whole",
+          'os.replace(out + ".tmp", out)' in open(os.path.join(HERE, "fetch_sellers.py")).read())
+    js = open(os.path.join(HERE, "api", "_x402.js")).read()
+    check("listing: every quote carries a service name, tags and an icon for the facilitator's directory",
+          'serviceName: SERVICE_NAME' in js and "tags: opts.tags || SERVICE_TAGS" in js and "apple-touch-icon.png" in js
+          and os.path.exists(os.path.join(HERE, "public", "apple-touch-icon.png")))
+    run = os.path.expanduser("~/Automation/whatagentsbuy-daily/run.sh")
+    if os.path.exists(run):          # the job script lives outside the repo; absent on CI
+        sh = open(run).read()
+        for name, cmd in (("solana", "python3 sweep_solana.py --hours 24"), ("registry", "python3 fetch_registry.py"),
+                          ("sellers", "python3 fetch_sellers.py")):
+            check(f"daily job: the {name} step starts before the Base sweep and is collected after it",
+                  sh.index(f"bg_start {name} {cmd}") < sh.index("python3 -u sweep.py --hours 24") < sh.index(f"bg_done {name} "))
+            check(f"daily job: the {name} step is not also run in line", sh.count(cmd) == 1)
+        check("daily job: the probe still waits for the registry and the seller list",
+              sh.index("bg_done registry ") < sh.index("python3 probe.py") and sh.index("bg_done sellers ") < sh.index("python3 probe.py"))
+        check("daily job: a failed background step is still a failure of the run",
+              'then say "$2"; else fail "$3"; fi' in sh)
+        check("daily job: the alert names which health checks failed", "healthcheck_failing.txt" in sh)
+        live = [ln for ln in sh.splitlines() if not ln.lstrip().startswith("#")]
+        check("daily job: no deploy command packs the project into an archive",
+              not any("--archive" in ln for ln in live))
+        check("daily job: a used-up upload allowance is waited out on either plan, and any other error ends the wait",
+              'grep -q "api-upload-" "$DEPLOY_OUT" && break' in sh and "sleep 600" in sh
+              and 'grep -q "api-upload-" "$DEPLOY_OUT" || { cat "$DEPLOY_OUT" >> "$LOG"; break; }' in sh)
+        wd = os.path.expanduser("~/Automation/whatagentsbuy-watchdog/watchdog.sh")
+        if os.path.exists(wd):
+            check("watchdog: its repair deploy does not pack an archive either",
+                  not any("--archive" in ln for ln in open(wd).read().splitlines() if not ln.lstrip().startswith("#")))
+    import healthcheck
+    check("alerts: eleven days of one problem read as one problem, and a second problem is named",
+          healthcheck.failing_summary(["2026-11-06: swept window covers the whole day :: x", "2026-11-07: swept window covers the whole day :: y",
+                                       "tape has no gaps :: missing 2026-10-03"]) == "swept window covers the whole day x2; tape has no gaps x1")
+    if not _built_after_code():
+        return
+    p = os.path.join(HERE, "public", "bot", "index.html")
+    check("bot: the page the name tag points at exists", os.path.exists(p))
+    if os.path.exists(p):
+        page = html.unescape(open(p, errors="replace").read())
+        check("bot: the page shows the exact name tag, says it never pays, and offers the check",
+              ua in page and "It never pays" in page and "/x402/check?host=your.host" in page and "/submit" in page)
+        check("bot: the page is in the sitemap", "<loc>https://whatagentsbuy.com/bot</loc>" in open(os.path.join(HERE, "public", "sitemap.xml")).read())
+
+
+def test_a_day_swept_for_two_hours_is_not_a_day():
+    """12/16/26. From 11/6 to 11/16 the sweep's fixed block count covered 2.4 hours of each day. Those files had
+    zero failed queries, so the market series called them trusted and published a 90% crash that never happened,
+    while the health check failed on them every morning. Both now ask the same question."""
+    import tempfile
+    import healthcheck
+    short = {"date": "2026-11-10", "hours": 24.0, "meta": {"failed_queries": 0, "total_queries": 616},
+             "by_address": {"0xaa": _addr_day(100.0, 0.10, 0.0), "0xbb": _addr_day(900.0, 0.99, 0.0)}}
+    full = dict(short, date="2026-11-17", meta={"failed_queries": 0, "total_queries": 660, "window_hours_measured": 24.0})
+    refill = dict(short, date="2026-11-11", meta={"failed_queries": 0, "total_queries": 660, "backfilled": True})
+    old_day = dict(short, date="2026-11-05")
+    check("window: a day with no measured window after 11/6 was not swept whole", market.whole_window(short) is False)
+    check("window: a measured 24 hour window is whole", market.whole_window(full) is True)
+    check("window: a window measured short is not whole",
+          market.whole_window(dict(full, meta=dict(full["meta"], window_hours_measured=2.4))) is False)
+    check("window: a timestamp-bounded backfill is whole", market.whole_window(refill) is True)
+    check("window: before the block-time change the question does not arise", market.whole_window(old_day) is True)
+    d = tempfile.mkdtemp()
+    for day in (short, full, refill, old_day):
+        json.dump(day, open(os.path.join(d, f"settlements_{day['date']}.json"), "w"))
+    old = market.HIST
+    try:
+        market.HIST = d
+        m = market.build()
+    finally:
+        market.HIST = old
+    by = {x["date"]: x for x in m["series"]}
+    check("window: the short day is held out of the published series",
+          by["2026-11-10"]["trusted"] is False and by["2026-11-10"]["full_window"] is False
+          and m["days_untrusted"] == ["2026-11-10"])
+    check("window: it was held out for its window, not for anything else",
+          by["2026-11-10"]["swept_clean"] is True and by["2026-11-10"]["splittable"] is True)
+    check("window: the whole days still count", m["days_trusted"] == 3 and m["last_7d"]["days"] == 3)
+    check("health: the known October gap is a named list of 23 days",
+          len(healthcheck.KNOWN_GAPS) == 23 and "2026-10-03" in healthcheck.KNOWN_GAPS and "2026-10-25" in healthcheck.KNOWN_GAPS
+          and "2026-10-26" not in healthcheck.KNOWN_GAPS and "2026-10-02" not in healthcheck.KNOWN_GAPS)
+    check("health: the known gap is not reported again",
+          healthcheck.unexpected_gaps(["2026-10-02", "2026-10-26", "2026-10-27"]) == [])
+    check("health: a NEW missing day is reported",
+          healthcheck.unexpected_gaps(["2026-10-02", "2026-10-26", "2026-10-28"]) == ["2026-10-27"]
+          and healthcheck.unexpected_gaps(["2026-12-14", "2026-12-16"]) == ["2026-12-15"])
+    src = open(os.path.join(HERE, "healthcheck.py")).read()
+    check("health: a short-window day passes only when the published series holds it out",
+          "full or date in held_out" in src and "counts it as a real day" in src)
+    # 12/16/26: on GitHub this failed on nine pushes in two hours, one email each. data/market.json is rebuilt
+    # daily on the Mac but committed only now and then (GitHub had the 11/26 build), so the check judged a
+    # series built three weeks before the rule existed. A series is held to the rule only if it was built on or
+    # after the day the rule shipped. The build date is in the file, so the Mac and GitHub answer alike.
+    series = json.load(open(os.path.join(HERE, "data", "market.json")))
+    short_days = {f"2026-11-{n:02d}" for n in range(6, 17)}
+    check("published series: a build from before the whole-window rule is not judged by it",
+          _built_under_window_rule({"generated": "2026-11-26 13:26:17 UTC"}) is False
+          and _built_under_window_rule({}) is False
+          and _built_under_window_rule({"generated": "2026-12-16 14:46:17 UTC"}) is True)
+    if _built_under_window_rule(series):
+        check("published series: the eleven short November days are all held out",
+              short_days <= set(series.get("days_untrusted") or []), str(sorted(short_days - set(series.get("days_untrusted") or []))))
+
+
+def test_the_payai_directory_is_the_third_source_of_the_crawl():
+    """12/16/26. 1,076 of the 2,414 hosts in the PayAI facilitator's directory were in neither of the crawler's
+    two sources: sellers that had taken a payment and had never been looked at. Neil: "sure do all these"."""
+    import tempfile
+    import probe, fetch_payai
+    keep = fetch_payai.keep
+    L = lambda url: {"resource": url, "accepts": [{"payTo": "0x" + "ab" * 20, "amount": "1000"}]}
+    check("payai: a throwaway tunnel, a bare IP and a host with a port are left out",
+          [fetch_payai.is_throwaway(h) for h in ("abc-1-2-3-4.run.pinggy-free.link", "x.ngrok-free.app", "10.0.0.7",
+                                                 "shop.example.com:8443", "localhost", "", "api.example.com")]
+          == [True, True, True, True, True, True, False])
+    check("payai: only http listings on real hosts are kept",
+          [i["resource"] for i in keep([L("https://api.example.com/a"), L("https://x.trycloudflare.com/a"),
+                                        L("ftp://api.example.com/a"), "junk", {"resource": None}])] == ["https://api.example.com/a"])
+    check("payai: the host is read from the listing's URL", fetch_payai.host_of("https://API.Example.com/v1/x") == "api.example.com"
+          and fetch_payai.host_of("not a url") == "")
+    d = tempfile.mkdtemp()
+    json.dump([L("https://both.example.com/cdp-route")], open(os.path.join(d, "cdp_resources_raw.json"), "w"))
+    json.dump({"origins": [{"host": "scan.example.com", "usd": 5.0}]}, open(os.path.join(d, "x402scan_sellers.json"), "w"))
+    json.dump([L("https://both.example.com/payai-route"), L("https://new.example.com/a"), L("https://new.example.com/b"),
+               L("https://scan.example.com/listed")], open(os.path.join(d, "payai_resources_raw.json"), "w"))
+    old = probe.DATA
+    try:
+        probe.DATA = d
+        by, demand, origins = probe.load_universe()
+        only = set(probe.PAYAI_ONLY)
+        os.remove(os.path.join(d, "payai_resources_raw.json"))
+        by2, _, origins2 = probe.load_universe()
+        only2 = set(probe.PAYAI_ONLY)
+    finally:
+        probe.DATA = old
+        probe.PAYAI_ONLY.clear()
+    check("payai: a host only the directory lists joins the crawl with its listings",
+          "new.example.com" in origins and len(by["new.example.com"]) == 2 and "new.example.com" in only)
+    check("payai: a host Coinbase already lists keeps Coinbase's listings",
+          [i["resource"] for i in by["both.example.com"]] == ["https://both.example.com/cdp-route"] and "both.example.com" not in only)
+    check("payai: a host x402scan knew only by its money now has real listings to probe",
+          [i["resource"] for i in by["scan.example.com"]] == ["https://scan.example.com/listed"] and "scan.example.com" in only
+          and demand["scan.example.com"]["usd"] == 5.0)
+    check("payai: with no snapshot the crawl is exactly what it was",
+          sorted(origins2) == ["both.example.com", "scan.example.com"] and by2["scan.example.com"] == [] and only2 == set())
+    src = open(os.path.join(HERE, "probe.py")).read()
+    check("payai: a host only the directory lists is never called listed in Coinbase's registry",
+          'r["listed_in_payai"] = r["origin"] in PAYAI_ONLY' in src and 'r["listed_in_cdp"] = False' in src)
+    check("payai: the snapshot refuses a materially smaller pull and is moved into place whole",
+          fetch_payai.FLOOR_RATIO == 0.75 and 'os.replace(OUT + ".tmp", OUT)' in open(os.path.join(HERE, "fetch_payai.py")).read())
+    run = os.path.expanduser("~/Automation/whatagentsbuy-daily/run.sh")
+    if os.path.exists(run):
+        sh = open(run).read()
+        check("daily job: the directory is fetched alongside the sweep and collected before the probe",
+              sh.index("bg_start payai python3 fetch_payai.py") < sh.index("python3 -u sweep.py --hours 24")
+              < sh.index('say "payai directory ok"') < sh.index("python3 probe.py"))
+        check("daily job: a failed directory fetch is a warning, not a failed run",
+              'else say "payai directory fetch failed (the crawl uses the last good copy)"; fi' in sh)
+
+
+def test_commissioned_checks_lead_the_homepage_while_they_are_current():
+    import submissions as S
+    fee = lambda c: {"tx": "0x" + c * 64, "usdc": 1.0, "paid": "2026-12-01"}
+    rows = [_sub(host="a.example.com", status="checked", bought="2026-12-16", post="a-post", fee=fee("a")),
+            _sub(host="b.example.com", status="checked", bought="2026-12-10", post="b-post", fee=fee("b"), issue=6),
+            _sub(host="old.example.com", status="checked", bought="2026-11-01", post="old-post", fee=fee("c"), issue=7),
+            _sub(host="free.example.com", status="checked", bought="2026-12-15", post="free-post", issue=8),
+            _sub(host="wait.example.com", status="bought", bought="2026-12-16", fee=fee("d"), issue=9),
+            _sub(host="m1.example.com", status="checked", bought="2026-12-14", post="mixed-post", fee=fee("e"), issue=10),
+            _sub(host="m2.example.com", status="checked", bought="2026-12-14", post="mixed-post", issue=11)]
+    lead = S.lead_posts(rows, "2026-12-16")
+    check("lead: current commissioned checks, newest check first", lead == ["a-post", "b-post"], str(lead))
+    check("lead: a check nobody paid for does not lead", "free-post" not in lead)
+    check("lead: a lapsed commissioned check gives up its place", "old-post" not in lead)
+    check("lead: a write-up that also covers an unpaid service does not lead", "mixed-post" not in lead)
+    check("lead: on day 31 the older one drops out", S.lead_posts(rows, "2027-01-10") == ["a-post"])
+    many = [_sub(host=f"s{i}.example.com", status="checked", bought=f"2026-12-{10 + i:02d}", post=f"p{i}",
+                 fee=fee(str(i)), issue=20 + i) for i in range(5)]
+    check("lead: never more than three at a time", S.lead_posts(many, "2026-12-16") == ["p4", "p3", "p2"] and S.LEAD_MAX == 3)
+    check("lead: nothing commissioned, nothing leads", S.lead_posts([_sub()], "2026-12-16") == [])
+    same_day = [_sub(host="am.example.com", status="checked", bought="2026-12-16", bought_at="2026-12-16T13:26:32Z", post="am-post", fee=fee("a")),
+                _sub(host="pm.example.com", status="checked", bought="2026-12-16", bought_at="2026-12-16T17:29:12Z", post="pm-post", fee=fee("b"), issue=6)]
+    check("lead: on the same day the later purchase leads", S.lead_posts(same_day, "2026-12-16") == ["pm-post", "am-post"]
+          and S.lead_posts(same_day[::-1], "2026-12-16") == ["pm-post", "am-post"])
+
+
+def test_the_fee_email_says_when_no_new_money_arrived():
+    """12/16/26: "1 check fee paid ($1), #62 sipiteno.com" went out for a dollar that had arrived on 12/10 and had
+    only just been matched to its submission. Neil: "did they JUST pay i got another notification?"."""
+    import datetime
+    import fees as F
+    now = datetime.datetime(2026, 12, 16, 17, 6, tzinfo=datetime.timezone.utc)
+    old = {"usdc": 1.0, "date": "2026-12-10", "issue": 62, "host": "sipiteno.com", "first_seen": "2026-12-10T19:52:24+00:00"}
+    new = {"usdc": 1.0, "date": "2026-12-16", "host": "api.example.com", "first_seen": "2026-12-16T16:50:00+00:00"}
+    subj, matched = F.fee_subject([old], now)
+    check("fee email: an earlier payment being matched says no new money, and names the day it was paid",
+          matched is True and subj.startswith("What Agents Buy: no new money.") and "2026-12-10" in subj and "#62 sipiteno.com" in subj, subj)
+    subj, matched = F.fee_subject([new], now)
+    check("fee email: a payment that just arrived still reads as a payment",
+          matched is False and subj == "What Agents Buy: 1 check fee paid ($1), for api.example.com (quick check, $1)", subj)
+    check("fee email: one fresh payment in the batch keeps the payment wording", F.fee_subject([old, new], now)[1] is False)
+    untied = {"usdc": 1.0, "date": "2026-12-10", "first_seen": "2026-12-10T19:52:24+00:00"}
+    check("fee email: an old payment still tied to nothing is not called matched", F.fee_subject([untied], now)[1] is False)
+    check("fee email: six hours is the line", F.is_earlier_payment({"first_seen": "2026-12-16T11:06:00+00:00"}, now) is True
+          and F.is_earlier_payment({"first_seen": "2026-12-16T11:07:00+00:00"}, now) is False
+          and F.is_earlier_payment({}, now) is False)
+
+
+# --- 12/17/26: the SEO pass, the pages that did not exist, and the contact form ----------------------------------
+# The audit that led here: 919 of 920 pages shared one h1 (the site name), /sellers was a 404, 728 of 808 seller
+# pages were in no sitemap and 624 had no link from anywhere, descriptions ran to 588 characters, and no page had
+# a doctype or a language. Each test below holds one of those fixed, on the pages as built.
+def _pub(rel):
+    return open(os.path.join(HERE, "public", rel), encoding="utf-8").read()
+
+
+def _built_pages():
+    """(path as served, html) for every built page."""
+    import re as _re
+    root = os.path.join(HERE, "public")
+    for base, _, files in os.walk(root):
+        for name in files:
+            if name.endswith(".html"):
+                p = os.path.join(base, name)
+                rel = "/" + os.path.relpath(p, root)
+                yield _re.sub(r"/index\.html$", "", rel) or "/", open(p, encoding="utf-8").read()
+
+
+def test_seo_every_page_has_a_doctype_a_language_and_one_h1_of_its_own():
+    import re as _re
+    if not _built_after_code():
+        return
+    no_doc, no_lang, bad_h1, brand_h1, n = [], [], [], [], 0
+    for path, d in _built_pages():
+        n += 1
+        if not d.lstrip().lower().startswith("<!doctype html>"):
+            no_doc.append(path)
+        if not _re.search(r'<html[^>]*\blang="en"', d[:400], _re.I):
+            no_lang.append(path)
+        if len(_re.findall(r"<h1[\s>]", d)) != 1:
+            bad_h1.append(path)
+        if path != "/" and '<h1 class="brand"' in d:
+            brand_h1.append(path)
+    check("seo: the build wrote pages to check", n > 900, str(n))
+    check("seo: every page starts with a doctype", not no_doc, str(no_doc[:5]))
+    check("seo: every page names its language", not no_lang, str(no_lang[:5]))
+    check("seo: every page has exactly one h1", not bad_h1, str(bad_h1[:5]))
+    check("seo: the site name is the h1 on the home page only", not brand_h1 and '<h1 class="brand"' in _pub("index.html"),
+          str(brand_h1[:5]))
+    heads = {}
+    for path, d in _built_pages():
+        m = _re.search(r"<h1[^>]*>(.*?)</h1>", d, _re.S)
+        heads.setdefault(_re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else "", []).append(path)
+    shared = {h: v for h, v in heads.items() if len(v) > 1}
+    check("seo: no two pages share a headline", not shared, str(list(shared.items())[:3]))
+
+
+def test_seo_meta_descriptions_fit_a_search_result():
+    import re as _re
+    if not _built_after_code():
+        return
+    missing, long_ = [], []
+    for path, d in _built_pages():
+        m = _re.search(r'<meta name="description" content="([^"]*)"', d)
+        if not m or len(html.unescape(m.group(1)).strip()) < 40:
+            missing.append(path)
+        elif len(html.unescape(m.group(1))) > 155:
+            long_.append((path, len(html.unescape(m.group(1)))))
+    check("seo: every page has a description worth reading (40 characters or more)", not missing, str(missing[:5]))
+    check("seo: no description is over 155 characters", not long_, str(long_[:5]))
+    home = _pub("index.html")
+    check("seo: the long description is kept for link previews",
+          len(html.unescape(_re.search(r'<meta property="og:description" content="([^"]*)"', home).group(1))) > 155)
+    check("seo: the home page keeps the title it ranks for",
+          "<title>What Agents Buy | x402 API reviews for agentic commerce</title>" in home)
+    check("seo: the home page says what the site is and who publishes it, as data",
+          '"@type":"WebSite"' in home and '"@type":"Organization"' in home and "SearchAction" not in home)
+
+
+def test_seo_sellers_hub_links_every_seller_page_and_the_sitemap_lists_them():
+    import re as _re
+    if not _built_after_code():
+        return
+    sdir = os.path.join(HERE, "public", "s")
+    hosts = sorted(h for h in os.listdir(sdir) if os.path.exists(os.path.join(sdir, h, "index.html")))
+    hub, sm = _pub("sellers/index.html"), _pub("sitemap.xml")
+    check("sellers: the page exists with the live count in its title",
+          bool(_re.search(r"<title>x402 sellers: [\d,]+ rated and graded \| What Agents Buy</title>", hub)))
+    linked = set(_re.findall(r'href="/s/([^"]+)"', hub))
+    check("sellers: every seller page is linked from /sellers", not (set(hosts) - linked),
+          str(sorted(set(hosts) - linked)[:5]))
+    check("sellers: /sellers links only pages that exist", not (linked - set(hosts)), str(sorted(linked - set(hosts))[:5]))
+    in_sm = dict(_re.findall(r"<loc>https://whatagentsbuy\.com/s/([^<]+)</loc><lastmod>(\d{4}-\d{2}-\d{2})</lastmod>", sm))
+    check("sitemap: every seller page is listed, each with a lastmod", not (set(hosts) - set(in_sm)),
+          str(sorted(set(hosts) - set(in_sm))[:5]))
+    check("sitemap: it lists no seller page that was not built", not (set(in_sm) - set(hosts)))
+    check("sitemap: seller pages carry the date of their evidence, not one date for all", len(set(in_sm.values())) > 5)
+    check("sitemap: /sellers, /pricing, /contact and /privacy are listed",
+          all(f"<loc>https://whatagentsbuy.com{u}</loc>" in sm for u in ("/sellers", "/pricing", "/contact", "/privacy")))
+    check("sellers: the home page, the leaderboard and /about link to it",
+          all('href="/sellers"' in _pub(p) for p in ("index.html", "leaderboard/index.html", "about/index.html")))
+    back = [h for h in hosts if _pub(f"s/{h}/index.html").count('href="/sellers"') < 2]
+    check("sellers: every seller page links back to /sellers in its own text, not only the footer", not back, str(back[:5]))
+    titled = [h for h in hosts[:200] if f"<title>Is {html.escape(h)} safe to pay? x402 check and grade | What Agents Buy</title>"
+              not in _pub(f"s/{h}/index.html") and "check ordered" not in _pub(f"s/{h}/index.html")]
+    check("sellers: a seller page is titled with the question people type", not titled, str(titled[:5]))
+
+
+def test_seo_titles_headlines_and_links_between_pages():
+    import re as _re
+    if not _built_after_code():
+        return
+    lb, pf = _pub("leaderboard/index.html"), _pub("preflight/index.html")
+    h1 = lambda d: _re.sub(r"<[^>]+>", "", _re.search(r"<h1[^>]*>(.*?)</h1>", d, _re.S).group(1))
+    title = lambda d: html.unescape(_re.search(r"<title>(.*?)</title>", d, _re.S).group(1))
+    check("leaderboard: title and h1 say 'x402 leaderboard'",
+          "x402 leaderboard" in title(lb).lower() and "x402 leaderboard" in h1(lb).lower())
+    check("leaderboard: a seller with a page is linked to it, and the wallet link stays",
+          bool(_re.search(r'<a class="lbname" href="/s/[^"]+">', lb)) and "basescan.org/address/" in lb)
+    dead = [u for u in set(_re.findall(r'href="/s/([^"#]+)"', lb))
+            if not os.path.exists(os.path.join(HERE, "public", "s", u, "index.html"))]
+    check("leaderboard: it links no seller page that does not exist", not dead, str(dead[:5]))
+    for phrase in ("Is this x402 API safe", "x402 seller check"):
+        check(f"preflight: title and h1 carry '{phrase}'", phrase in title(pf) and phrase in h1(pf), title(pf))
+    feed = json.load(open(os.path.join(HERE, "data", "feed.json")))
+    broken, unlinked, long_titles = [], [], []
+    for po in feed:
+        d = _pub(f"p/{po['id']}/index.html")
+        for u in set(_re.findall(r'href="/s/([^"#]+)"', d)):
+            if not os.path.exists(os.path.join(HERE, "public", "s", u, "index.html")):
+                broken.append((po["id"], u))
+        host = (po.get("api") or {}).get("name") or ""
+        if host and " " not in host and "." in host and os.path.exists(os.path.join(HERE, "public", "s", host, "index.html")) \
+                and f'href="/s/{host}"' not in d:
+            unlinked.append(po["id"])
+        if len(title(d)) > 130 or "—" in title(d):
+            long_titles.append((po["id"], len(title(d))))
+        if po.get("title") and po["title"][:40] not in html.unescape(h1(d)):
+            unlinked.append(po["id"] + " (its headline is not its h1)")
+    check("posts: no post links a seller page that does not exist", not broken, str(broken[:5]))
+    check("posts: every post about a seller with a page links to it, and its headline is its h1", not unlinked, str(unlinked[:5]))
+    check("posts: no title tag is a paragraph, and none carries an em-dash", not long_titles, str(long_titles[:5]))
+    about = _pub("about/index.html")
+    top = about[about.index('<h1 class="pageh1">'):][:6000]
+    check("about: the top of the page has a plain way to the feed, to /sellers and to /submit",
+          "Go to the feed" in top and 'href="/"' in top and 'href="/sellers"' in top and 'href="/submit"' in top)
+    check("about: the conflicts paragraph stands as written",
+          "Apart from those two things, the only money moving is mine, going out, to buy the things" in about.replace("\n", " "))
+    sp = next(h for h in ("api.sipiteno.com", "sipiteno.com") if os.path.exists(os.path.join(HERE, "public", "s", h, "index.html")))
+    sd = _pub(f"s/{sp}/index.html")
+    check("seller page: it answers the question in plain words, with the light explained in the same sentence",
+          f"Is {sp} safe to pay?" in sd and "which means" in sd)
+
+
+def test_old_host_redirects_and_the_bots_share_one_name():
+    import onchain, probe
+    v = json.load(open(os.path.join(HERE, "vercel.json")))
+    by_host = {}
+    for r in v["redirects"]:
+        for h in r.get("has", []):
+            by_host.setdefault(h["value"], []).append((r["source"], r["destination"], r.get("permanent")))
+    old = sorted(by_host.get("touchstone.neilkpatel.com", []))
+    check("vercel: the old host redirects for good, the root and every path, the way www does",
+          old == [("/", "https://whatagentsbuy.com/", True), ("/:path*", "https://whatagentsbuy.com/:path*", True)]
+          and sorted(by_host.get("www.whatagentsbuy.com", [])) == old, str(old))
+    check("vercel: security.txt is served as plain text",
+          any(h["source"] == "/.well-known/security.txt" and h["headers"][0]["value"].startswith("text/plain")
+              for h in v["headers"]))
+    want = probe.UA["User-Agent"]
+    check("bots: sweep.py and onchain.py send the name probe.py sends, not the old address",
+          sweep.UA["User-Agent"] == want and onchain.UA["User-Agent"] == want and "touchstone" not in want, want)
+
+
+def test_the_pages_that_did_not_exist_and_no_email_address_anywhere():
+    import re as _re
+    import submissions as S
+    if not _built_after_code():
+        return
+    pr, ct, pv = _pub("pricing/index.html"), _pub("contact/index.html"), _pub("privacy/index.html")
+    sec = _pub(".well-known/security.txt")
+    routes_src = open(os.path.join(HERE, "api", "_routes.js")).read()
+    routes = json.loads(routes_src.split("/*ROUTES-JSON-START*/")[1].split("/*ROUTES-JSON-END*/")[0])
+    live = os.path.exists(os.path.join(HERE, "api", "x402", "[fn].js"))
+    shown = [r for r in routes if r["name"] != "check" and (r.get("own_file") or live)]
+    missing = [r["name"] for r in shown if f'/x402/{r["name"]}</code>' not in pr]
+    check("pricing: every live paid lookup in api/_routes.js is on the page", shown and not missing, str(missing))
+    check("pricing: the check costs what submissions.py charges, and the limit is the code's",
+          f"${S.FEE_USDC:g}: a check of one x402 seller" in pr and f"${S.MAX_TEST_USDC:.2f}" in pr
+          and "never for the grade" in pr)
+    check("contact: the page is a form that posts to /api/contact, with a honeypot and a line for agents",
+          'action="/api/contact"' in ct and 'name="message"' in ct and 'name="reply_to"' in ct and 'name="about"' in ct
+          and 'name="website"' in ct and "Agents: POST JSON to https://whatagentsbuy.com/api/contact with a message field." in ct)
+    check("contact: GitHub for anything public, and LinkedIn, are still there",
+          "github.com/neilkpatel/whatagentsbuy/issues" in ct and "linkedin.com/in/" in ct and "corrected in public" in ct)
+    check("privacy: it says what a message, a tool call and a payment record, and that the chain is public",
+          all(x in pv for x in ("sets a cookie", "16-character hash of your IP address", "paying wallet",
+                                "public by nature", "does not store your IP address", "/api/agent-usage.json")))
+    lines = sec.strip().split("\n")
+    check("security.txt: the form and the issue list, an expiry in the RFC 9116 form, and no mailto",
+          lines[0] == "Contact: https://whatagentsbuy.com/contact"
+          and lines[1] == "Contact: https://github.com/neilkpatel/whatagentsbuy/issues"
+          and bool(_re.fullmatch(r"Expires: \d{4}-\d{2}-\d{2}T00:00:00\.000Z", lines[2]))
+          and "Preferred-Languages: en" in lines and "Canonical: https://whatagentsbuy.com/.well-known/security.txt" in lines
+          and "mailto" not in sec, sec)
+    # One address at this domain was already in print and is not a way to reach anyone: the August post about
+    # five email checkers names the made-up address it fed them, test@whatagentsbuy.com. A post's words are not
+    # this test's to change, so that one string is set aside and everything else is held to none.
+    leaks = []
+    for path, d in list(_built_pages()) + [("/llms.txt", _pub("llms.txt")), ("/security.txt", sec)]:
+        if path == "/p/five-email-checkers":
+            d = d.replace("test@whatagentsbuy.com", "")
+        if "@whatagentsbuy.com" in d or "mailto:" in d:
+            leaks.append(path)
+    check("no address to write to is published: no mailto, and nothing at the site's own domain", not leaks, str(leaks[:5]))
+    check("the form is named where an agent or a person would look",
+          "/api/contact" in _pub("llms.txt") and 'href="/contact"' in _pub("about/index.html")
+          and 'href="/contact"' in _pub("bot/index.html") and 'href="/contact"' in _pub("index.html")
+          and "https://whatagentsbuy.com/api/contact" in open(os.path.join(HERE, "api", "mcp.js")).read())
+    src = open(os.path.join(HERE, "build.py")).read()
+    check("build: a contact-form row is dropped before anything is counted or published from it",
+          src.index('if _e.get("tool") == "contact":') < src.index("_DURABLE.append({"))
+
+
+def test_contact_messages_are_emailed_once_and_a_stranger_cannot_write_html_into_the_email():
+    import fees as F
+    row = {"id": 501, "ts": "2026-12-17T20:15:02+00:00", "tool": "contact",
+           "task": json.dumps({"message": "Your light for <b>x.example</b> is wrong.\n<script>alert(1)</script>",
+                               "reply_to": "me@example.org", "about": "x.example"})}
+    m = F.parse_contact(row)
+    check("contact email: a row is read back into its three fields",
+          m == {"id": 501, "ts": row["ts"], "message": "Your light for <b>x.example</b> is wrong.\n<script>alert(1)</script>",
+                "reply_to": "me@example.org", "about": "x.example"}, str(m))
+    check("contact email: a row of any other tool is not a message",
+          F.parse_contact({"id": 1, "tool": "paid_top", "task": "tx:0xabc"}) is None and F.parse_contact(None) is None)
+    cut = F.parse_contact({"id": 2, "tool": "contact", "task": '{"message": "cut off in the mid'})
+    check("contact email: a row that is not whole JSON still shows what arrived", cut["message"].startswith('{"message"') and cut["reply_to"] == "")
+    subj, body = F.contact_email([m])
+    check("contact email: the subject counts the messages",
+          subj == "What Agents Buy: 1 new message from the contact form"
+          and F.contact_email([m, m])[0] == "What Agents Buy: 2 new messages from the contact form", subj)
+    check("contact email: everything a stranger typed is escaped, and no link is made from it",
+          "<script>" not in body and "&lt;script&gt;alert(1)&lt;/script&gt;" in body and "&lt;b&gt;x.example" in body
+          and "<a " not in body and "me@example.org" in body)
+    check("contact email: it says the text is from a stranger", "typed by a stranger" in body and "Do not trust a link" in body)
+    sent, real_rows, real_send = [], F._event_rows, F._send
+    try:
+        F._event_rows = lambda days, parse, what: [x for x in map(parse, [row, {"id": 502, "tool": "paid_top", "task": "tx:0x1"},
+                                                                         dict(row, id=503)]) if x]
+        F._send = lambda subject, body: sent.append(subject) or True
+        state = {}
+        first = F.watch_contact(state)
+        again = F.watch_contact(state)
+        check("contact email: new messages go out as one email, and are recorded by row id",
+              len(first) == 2 and sent == ["What Agents Buy: 2 new messages from the contact form"]
+              and state["contact_notified"] == [501, 503], str((sent, state)))
+        check("contact email: the same rows are never emailed twice", again == [] and len(sent) == 1)
+        F._send = lambda subject, body: False
+        state2 = {}
+        check("contact email: a send that fails records nothing, so the next run tries again",
+              F.watch_contact(state2) == [] and "contact_notified" not in state2)
+    finally:
+        F._event_rows, F._send = real_rows, real_send
+    src = open(os.path.join(HERE, "fees.py")).read()
+    w = src[src.index("def watch():"):]
+    check("fee watch: the contact half runs inside its own try, after the sales half, before the state is saved",
+          w.index("watch_sales(every, state)") < w.index("mail = watch_contact(state)") < w.index("_save(STATE, state)")
+          and "the contact half failed" in w)
+
+
+# --- 12/17/26: two checks. The quick check ($1) is the check as it was; the full check ($5) is new --------------
+# Neil: "yes this is great actually i like the TIER", "and the $5 tier go". What the $5 buys is said once
+# (submissions.FULL_INCLUDES) and what no amount buys is said once (submissions.NEVER_SOLD). Nothing that grades
+# or ranks reads the plan.
+_FULL_FEE = {"tx": "0x" + "f5" * 32, "usdc": 5.0, "paid": "2026-12-18"}
+
+
+def _full(**kw):
+    row = _sub(fee=dict(_FULL_FEE), plan="full")
+    row.update(kw)
+    return row
+
+
+def test_the_full_check_and_the_paid_route_hold_the_same_numbers_and_words():
+    import re
+    import submissions as S
+    js = open(os.path.join(HERE, "api", "x402", "check.js")).read()
+
+    def const(name):
+        m = re.search(r"export const " + name + r" = ([0-9.]+);", js)
+        return float(m.group(1)) if m else None
+    check("tier: the quick check is still $1 for 30 days", S.FEE_USDC == 1.0 and S.FRESH_DAYS == 30)
+    check("tier: the full check is $5, counts for 60 days and tests up to 10 routes, against 3",
+          S.FULL_FEE_USDC == 5.0 and S.FULL_FRESH_DAYS == 60 and S.FULL_ROUTES == 10 and S.QUICK_ROUTES == 3)
+    check("tier: FULL_FEE in check.js is FULL_FEE_USDC", const("FULL_FEE") == S.FULL_FEE_USDC, str(const("FULL_FEE")))
+    check("tier: FEE in check.js is FEE_USDC", const("FEE") == S.FEE_USDC, str(const("FEE")))
+    check("tier: the paid route and the queue hold the same 60 days, 10 routes and 3 routes",
+          const("FULL_FRESH_DAYS") == S.FULL_FRESH_DAYS and const("FULL_ROUTES") == S.FULL_ROUTES
+          and const("QUICK_ROUTES") == S.QUICK_ROUTES)
+    check("tier: seven lines say what the full check includes, four say what is never sold",
+          len(S.FULL_INCLUDES) == 7 and len(S.NEVER_SOLD) == 4)
+    for line in S.FULL_INCLUDES:
+        check(f"tier: the paid route states it word for word: {line[:44]}", f'"{line}"' in js)
+    for line in S.NEVER_SOLD:
+        check(f"tier: the paid route states what is never sold, word for word: {line[:36]}", f'"{line}"' in js)
+    said = " ".join(S.FULL_INCLUDES)
+    for must in ("Up to 10 routes", "A quick check tests up to 3", "Two calls on each route", "wrong on purpose",
+                 "One free re-test after the seller fixes a fault", "Both results stay on the page",
+                 "A second check at day 30", "current for 60 days", "A quick check counts for 30",
+                 "A demand report on the seller page", "paying wallets", "repeat buyers", "share from the top buyer",
+                 "looks self-funded", "where the seller ranks", "bought ahead of $1 orders",
+                 "only test calls of $0.10 or less are bought"):
+        check(f"tier: the list says: {must}", must in said)
+    sold = " ".join(S.NEVER_SOLD)
+    check("tier: never sold: a look before publication, a delay, a removal, a say over the wording",
+          all(x in sold for x in ("before it is published", "delay", "removal", "say over the wording")))
+    table = {a: (b, c) for a, b, c in S.PLAN_ROWS}
+    check("tier: the table is built from the same numbers",
+          table["Price"] == ("$1", "$5") and table["Routes tested"] == ("up to 3", "up to 10")
+          and table["Counts as current for"] == ("30 days", "60 days, with a second check at day 30")
+          and table["Place in line"] == ("ahead of free submissions", "ahead of $1 orders")
+          and table["Dearest test call bought"] == ("$0.10", "$0.10"), str(table))
+    html_table = S.plans_table_html()
+    check("tier: the table has three columns, never more than four", html_table.count("<th>") == 3
+          and all(html.escape(a) in html_table for a, _, _ in S.PLAN_ROWS))
+    words = said + sold + " ".join(a + b + c for a, b, c in S.PLAN_ROWS) + S.QUEUE_ORDER_NOTE + S.NEVER_SOLD_LEAD
+    check("tier: no em-dash and no en-dash in the offer", "—" not in words and "–" not in words)
+    check("tier: the order line adds plan=full and the tag, in that order",
+          S.order_url("https://whatagentsbuy.com") == "https://whatagentsbuy.com/x402/check?host=your.host"
+          and S.order_url("https://whatagentsbuy.com", plan="full", src="pricing")
+          == "https://whatagentsbuy.com/x402/check?host=your.host&plan=full&src=pricing"
+          and S.order_url("https://whatagentsbuy.com", "a.example.com", src="llms")
+          == "https://whatagentsbuy.com/x402/check?host=a.example.com&src=llms"
+          and S.recheck_url("a.example.com", "https://whatagentsbuy.com") == "https://whatagentsbuy.com/x402/check?host=a.example.com")
+    graders = ["leaderboard.py", "preflight.py", "probe.py", "regrade.py", "regrade_verified.py", "grade_candidates.py",
+               "conform.py", "lab.py", "promote_verified.py", "receipts.py", "categorize.py", "market.py"]
+    for f in graders:
+        src = open(os.path.join(HERE, f)).read()
+        hit = re.search(r"FULL_FEE|plan_of\(|is_full\(|[\"']plan[\"']\s*:\s*[\"']full", src)
+        check(f"tier: {f} never reads which check was bought", hit is None, hit.group(0) if hit else "")
+
+
+def test_a_full_check_row_is_validated():
+    import submissions as S
+    v = S.validate
+    check("tier row: a full check with its $5 fee passes", v([_full()]) == [])
+    check("tier row: a row with no plan is a quick check, and passes as it always did",
+          v([_sub(fee=dict(_SITE_FEE))]) == [] and S.plan_of(_sub(fee=dict(_SITE_FEE))) == "quick" and S.plan_of(_full()) == "full")
+    check("tier row: plan quick may be written out", v([_sub(fee=dict(_SITE_FEE), plan="quick")]) == [])
+    check("tier row: a full check on a $1 fee is refused",
+          any("a full check costs $5" in e for e in v([_full(fee=dict(_FULL_FEE, usdc=1.0))])))
+    check("tier row: a full check with no fee is refused", any("a full check costs $5" in e for e in v([_sub(plan="full")])))
+    check("tier row: a full check at $4.99 is refused, and $5 exactly passes",
+          any("a full check costs $5" in e for e in v([_full(fee=dict(_FULL_FEE, usdc=4.99))])) and v([_full()]) == [])
+    check("tier row: a plan that is neither is refused", any("is not one of" in e for e in v([_full(plan="ful")])))
+    earlier_bad = _sub(status="checked", bought="2026-12-20", post="b-post",
+                       earlier=[{"bought": "2026-11-16", "post": "a-post", "plan": "full"}])
+    earlier_ok = _sub(status="checked", bought="2026-12-20", post="b-post",
+                      earlier=[{"bought": "2026-11-16", "post": "a-post", "plan": "full", "fee": dict(_FULL_FEE)}])
+    check("tier row: an earlier check called full needs its $5 fee too",
+          any("an earlier check" in e and "a full check costs $5" in e for e in v([earlier_bad])) and v([earlier_ok]) == [])
+    check("tier row: the $1 rule is the rule it was", any("below the $1 check fee" in e for e in v([_sub(fee=dict(_SITE_FEE, usdc=0.5))])))
+
+
+def test_full_checks_wait_ahead_of_quick_ones_each_in_the_order_paid():
+    import submissions as S
+    quick_first = _sub(host="q1.example.com", issue=71, fee=dict(_SITE_FEE, tx="0x" + "a1" * 32), ordered_at="2026-12-17T03:00:00Z")
+    quick_last = _sub(host="q2.example.com", via="site", issue=None, fee=dict(_SITE_FEE, tx="0x" + "a2" * 32), ordered_at="2026-12-18T09:00:00Z")
+    full_first = _full(host="f1.example.com", issue=72, fee=dict(_FULL_FEE, tx="0x" + "b1" * 32), ordered_at="2026-12-17T16:00:00Z")
+    full_last = _full(host="f2.example.com", via="site", issue=None, fee=dict(_FULL_FEE, tx="0x" + "b2" * 32), ordered_at="2026-12-18T10:00:00Z")
+    free_old = _sub(host="free.example.com", submitted="2026-09-01", issue=3)
+    full_done = _full(host="done.example.com", submitted="2026-12-01", issue=60, status="checked", bought="2026-12-05",
+                      post="d-post", fee=dict(_FULL_FEE, tx="0x" + "b3" * 32), ordered_at="2026-12-05T01:00:00Z")
+    rows = [quick_last, free_old, full_last, full_done, quick_first, full_first]
+    got = [r["host"] for r in S.public_rows(rows)]
+    check("queue order: full checks waiting, then quick checks waiting, each in the order paid, then the rest oldest first",
+          got == ["f1.example.com", "f2.example.com", "q1.example.com", "q2.example.com", "free.example.com", "done.example.com"], str(got))
+    check("queue order: a later $5 order goes ahead of an earlier $1 order, and never the other way",
+          got.index("f2.example.com") < got.index("q1.example.com"))
+    check("queue order: the order does not depend on how the rows arrive", [r["host"] for r in S.public_rows(rows[::-1])] == got)
+
+    # with no full check anywhere, the order is the one the old rule gave
+    def old_rule(rs):
+        return sorted(rs, key=lambda r: (0 if S.paid_waiting(r) else 1,
+                                         (r.get("ordered_at") or r["fee"]["paid"]) if S.paid_waiting(r) else r["submitted"],
+                                         r.get("issue") or 0, r["host"]))
+    plain = [quick_last, free_old, quick_first, _sub(host="b.example.com", submitted="2026-10-01", issue=9, status="checked",
+                                                    bought="2026-10-05", post="p-post")]
+    check("queue order: with only $1 and free rows, nothing moved", S.public_rows(plain) == old_rule(plain))
+    live = S.load()
+    check("queue order: today's real queue sorts exactly as it did", S.public_rows(live) == old_rule(live))
+    done_only = [full_done, free_old, _sub(host="c.example.com", submitted="2026-11-01", issue=8)]
+    check("queue order: a full check that is already done does not jump anything", S.public_rows(done_only) == old_rule(done_only))
+    out = "".join(S.rows_html(rows))
+    check("queue: a full check wears its mark beside the gold tag, and a quick one does not",
+          out.count('class="fulltag"') == 3 and "Paid $5 check fee" in out and "Paid $1 check fee" in out)
+    check("queue: a row nobody marked full reads as it did",
+          S.rows_html([quick_first]) == [x for x in S.rows_html([quick_first]) if "fulltag" not in x])
+
+
+def test_a_full_check_counts_as_current_for_sixty_days():
+    import submissions as S
+    full = _full(host="full.example.com", status="checked", bought="2026-11-16", post="a-post")
+    quick = _sub(host="quick.example.com", issue=6, status="checked", bought="2026-11-16", post="b-post", fee=dict(_SITE_FEE))
+    check("freshness: a full check is current through day 60 and out of date on day 61",
+          S.is_current(full, "2027-01-15") and not S.is_current(full, "2027-01-16")
+          and S.age_days(full, "2027-01-15") == 60 and S.current_until(full) == "2027-01-15" and S.fresh_days(full) == 60)
+    check("freshness: a quick check is current through day 30, as before",
+          S.is_current(quick, "2026-12-16") and not S.is_current(quick, "2026-12-17")
+          and S.current_until(quick) == "2026-12-16" and S.fresh_days(quick) == 30)
+    check("freshness: on day 45 the full check is current and the quick one is not",
+          S.is_current(full, "2026-12-31") and not S.is_current(quick, "2026-12-31"))
+    old_q, old_f = S.rows_html([quick], today="2026-12-31")[0], S.rows_html([full], today="2027-01-16")[0]
+    check("freshness: each says how old in its own number of days",
+          "More than 30 days old" in old_q and "More than 60 days old" in old_f
+          and "days old" not in S.rows_html([full], today="2026-12-31")[0])
+    b45, b61 = S.badge_svg(full, "2026-12-31"), S.badge_svg(full, "2027-01-16")
+    check("freshness: the badge of a full check is gold on day 45 and grey after day 60",
+          "#d4a72c" in b45 and "commissioned check" in b45 and "#8a8f98" in b61 and "over 60 days ago" in b61)
+    check("freshness: the badge of a quick check still turns grey after day 30", "over 30 days ago" in S.badge_svg(quick, "2026-12-31"))
+    # a quick result that is still up while a full re-check waits keeps its 30 days
+    waiting = _full(host="again.example.com", status="queued", earlier=[{"bought": "2026-11-16", "post": "a-post"}])
+    check("freshness: a quick result does not gain days because a full check has been ordered",
+          S.validate([waiting]) == [] and S.fresh_days(waiting) == 30 and not S.is_current(waiting, "2026-12-31")
+          and not S.has_full_result(waiting) and S.has_full_result(full) and not S.has_full_result(quick))
+    check("freshness: a full check still leads the home page on day 45", S.lead_posts([full, quick], "2026-12-31") == ["a-post"])
+    api = S.api_payload([full, quick], "https://whatagentsbuy.com", "2026-12-31", page_hosts={"full.example.com", "quick.example.com"})
+    by = {q["hosts"][0]: q for q in api["queue"]}
+    check("freshness: the queue file agrees",
+          by["full.example.com"]["current"] is True and by["full.example.com"]["current_until"] == "2027-01-15"
+          and by["quick.example.com"]["current"] is False and by["quick.example.com"]["current_until"] == "2026-12-16")
+
+
+def test_the_queue_file_shows_the_plan_and_both_prices():
+    import submissions as S
+    site = "https://whatagentsbuy.com"
+    rows = [_full(host="full.example.com", ordered_at="2026-12-18T10:00:00Z"),
+            _sub(host="quick.example.com", issue=6, fee=dict(_SITE_FEE), ordered_at="2026-12-17T10:00:00Z"),
+            _sub(host="free.example.com", issue=7)]
+    api = S.api_payload(rows, site, "2026-12-18")
+    check("queue file: the $1 fee block is the one it was",
+          api["fee"]["usdc"] == 1.0 and api["fee"]["pay_to"] == S.PAY_TO and "x402/check?host=<hostname>" in api["fee"]["one_call"])
+    p = api["plans"]
+    check("queue file: both prices, with what each tests and how long it counts",
+          p["quick"] == {"usdc": 1.0, "routes_up_to": 3, "fresh_days": 30, "order": f"GET {site}/x402/check?host=<hostname>"}
+          and p["full"]["usdc"] == 5.0 and p["full"]["routes_up_to"] == 10 and p["full"]["fresh_days"] == 60
+          and p["full"]["order"] == f"GET {site}/x402/check?host=<hostname>&plan=full", str(p))
+    check("queue file: the full check's list and the never-sold list are the constants",
+          p["full"]["includes"] == S.FULL_INCLUDES and p["never_sold"] == S.NEVER_SOLD and "5 USDC" in p["full"]["or_send"])
+    q = {x["hosts"][0]: x for x in api["queue"]}
+    check("queue file: a full check row says so, a quick or free row carries no plan",
+          q["full.example.com"].get("plan") == "full" and q["full.example.com"]["fee_paid"]["usdc"] == 5.0
+          and "plan" not in q["quick.example.com"] and "plan" not in q["free.example.com"])
+    check("queue file: full first, then quick, then free", [x["hosts"][0] for x in api["queue"]]
+          == ["full.example.com", "quick.example.com", "free.example.com"] and "full checks, then quick checks" in api["what"])
+    check("queue file: renewal carries both spans", api["renewal"]["fresh_days"] == 30 and api["renewal"]["full_check_fresh_days"] == 60)
+
+
+def test_fees_reads_the_plan_and_the_source_and_names_the_check():
+    import datetime
+    import fees as F
+    tx, tx2 = "0x" + "aa" * 32, "0x" + "bb" * 32
+    payer = "0x" + "11" * 20
+    row = lambda task, status="paid": {"tool": "paid_check", "host": "API.Example.com", "status": status,
+                                       "ts": "2026-12-18T10:00:05+00:00", "task": task}
+    o = F.parse_order(row(f"tx:{tx}|via:cdp|payer:{payer}|nonce:0x01|plan:full|src:llms|route:https://api.example.com/v1/x?a=1"))
+    check("order row: the plan, the source and the route are all read",
+          o["plan"] == "full" and o["src"] == "llms" and o["route"] == "https://api.example.com/v1/x?a=1" and o["tx"] == tx
+          and o["host"] == "api.example.com")
+    pend = F.parse_order(row(f"payer:{payer}|nonce:0x02|plan:full|src:gh-reply", "pending"))
+    check("order row: a pending row carries them too", pend["plan"] == "full" and pend["src"] == "gh-reply" and pend["tx"] is None)
+    old = F.parse_order(row(f"tx:{tx}|payer:{payer}|nonce:0x01|route:https://api.example.com/v1/x?a=1"))
+    check("order row: a row with neither parses to exactly what it always did",
+          old == {"host": "api.example.com", "status": "paid", "ts": "2026-12-18T10:00:05+00:00", "tx": tx,
+                  "payer": payer, "nonce": "0x01", "route": "https://api.example.com/v1/x?a=1"})
+    forged = F.parse_order(row(f"tx:{tx}|payer:{payer}|nonce:0x01|route:https://api.example.com/x?a=1|plan:full|src:forged"))
+    check("order row: a route cannot forge the plan or the source", "plan" not in forged and "src" not in forged)
+    for bad in ("UPPER", "has space", "x" * 25, "a.b", ""):
+        check(f"order row: a source that breaks the rule is not read: {bad!r}",
+              "src" not in F.parse_order(row(f"payer:{payer}|nonce:0x03|src:{bad}", "pending")))
+    check("order row: any plan but full is a quick check", "plan" not in F.parse_order(row(f"payer:{payer}|nonce:0x04|plan:gold", "pending")))
+
+    check("amount: 5 USDC is a full check, 1 USDC is a quick check, anything else is neither",
+          F.plan_of(5.0) == "full" and F.plan_of(5) == "full" and F.plan_of(1.0) == "quick"
+          and [F.plan_of(x) for x in (0.99, 1.5, 3, 4.99, 5.01, 10, None, "x")] == [None] * 8)
+    site5 = {"usdc": 5.0, "host": "api.example.com", "ok": True}
+    thread5 = {"usdc": 5.0, "issue": 80, "host": "b.example.com", "ok": True}
+    bare5 = {"usdc": 5.0, "ok": True}
+    check("label: a $5 payment tied to a service is a full check, by an order on the site or by a GitHub thread",
+          F.plan_label(site5) == "full check, $5" and F.plan_label(thread5) == "full check, $5"
+          and F.plan_label({"usdc": 5.0, "issue": 81}) == "full check, $5")
+    check("label: a $1 payment tied to a service is a quick check", F.plan_label({"usdc": 1.0, "host": "a.example.com"}) == "quick check, $1")
+    check("label: a payment tied to nothing, or of another amount, gets no label",
+          F.plan_label(bare5) == "" and F.plan_label({"usdc": 3.0, "host": "a.example.com"}) == "" and F.plan_label({}) == "")
+
+    now = datetime.datetime(2026, 12, 18, 10, 6, tzinfo=datetime.timezone.utc)
+    fresh = {"date": "2026-12-18", "first_seen": "2026-12-18T10:00:00+00:00"}
+    check("subject: a full check says so", F.fee_subject([dict(site5, **fresh)], now)
+          == ("What Agents Buy: 1 check fee paid ($5), for api.example.com (full check, $5)", False))
+    check("subject: a quick check says so", F.fee_subject([dict(fresh, usdc=1.0, host="api.example.com")], now)
+          == ("What Agents Buy: 1 check fee paid ($1), for api.example.com (quick check, $1)", False))
+    check("subject: a GitHub thread with 5 USDC is a full check",
+          F.fee_subject([dict(thread5, **fresh)], now)[0] == "What Agents Buy: 1 check fee paid ($5), #80 b.example.com (full check, $5)")
+    check("subject: any other amount reads as it always did",
+          F.fee_subject([dict(fresh, usdc=3.0, host="api.example.com")], now)[0] == "What Agents Buy: 1 check fee paid ($3), for api.example.com"
+          and F.fee_subject([dict(bare5, **fresh)], now)[0] == "What Agents Buy: 1 check fee paid ($5), not tied to a submission yet")
+    both = F.fee_subject([dict(site5, **fresh), dict(fresh, usdc=1.0, issue=62, host="sipiteno.com")], now)[0]
+    check("subject: two payments, each named", both == "What Agents Buy: 2 check fees paid ($6), for api.example.com (full check, $5), "
+                                                     "#62 sipiteno.com (quick check, $1)", both)
+    matched = F.fee_subject([dict(usdc=5.0, issue=80, host="b.example.com", date="2026-12-10", first_seen="2026-12-10T10:00:00+00:00")], now)
+    check("subject: an earlier $5 being matched still says no new money, and which check",
+          matched[1] is True and matched[0].startswith("What Agents Buy: no new money.") and "(full check, $5)" in matched[0])
+
+    item = F.fee_item_html(dict(site5, tx=tx, payer=payer, date="2026-12-18", src="llms"), {}, [], "2026-12-18")
+    check("alert body: a full check says so, shows the source, and lists what is owed",
+          "This is a full check, $5." in item and "src=llms" in item and "$5 USDC" in item
+          and all(html.escape(x) in item for x in __import__("submissions").FULL_INCLUDES))
+    q = F.fee_item_html({"usdc": 1.0, "host": "a.example.com", "tx": tx2, "payer": payer, "date": "2026-12-18"}, {}, [], "2026-12-18")
+    check("alert body: a quick check says so, with no source line and no list",
+          "This is a quick check, $1." in q and "Link followed" not in q and "owes the buyer" not in q and "$1 USDC" in q)
+    odd = F.fee_item_html({"usdc": 3.0, "host": "a.example.com", "tx": tx2, "payer": payer, "date": "2026-12-18"}, {}, [], "2026-12-18")
+    untied = F.fee_item_html({"usdc": 5.0, "tx": tx2, "payer": payer, "date": "2026-12-18"}, {}, [], "2026-12-18")
+    check("alert body: another amount, or a payment tied to nothing, is reported as it always was",
+          "This is a" not in odd and "This is a" not in untied and "not cited by any submission yet" in untied)
+    check("alert body: a source is escaped", "<x>" not in F.fee_item_html(dict(site5, tx=tx, payer=payer, src="<x>"), {}, [], "2026-12-18"))
+
+    # the ledger keeps both
+    pay = {tx: {"ok": True, "usdc": 5.0, "payer": payer, "date": "2026-12-18", "block": 10},
+           tx2: {"ok": True, "usdc": 1.0, "payer": payer, "date": "2026-12-18", "block": 11}}
+    quick_order = F.parse_order(row(f"tx:{tx2}|payer:{payer}|nonce:0x05"))
+    news = F.tie_orders(pay, [o, dict(quick_order, host="q.example.com")])
+    for t in news:
+        F.stamp_plan(pay[t])
+    check("ledger: the full order keeps its plan and its source",
+          pay[tx]["host"] == "api.example.com" and pay[tx]["plan"] == "full" and pay[tx]["src"] == "llms")
+    check("ledger: the $1 order is tied the way it always was, and is a quick check",
+          pay[tx2]["host"] == "q.example.com" and pay[tx2]["via"] == "x402/check" and pay[tx2]["plan"] == "quick" and "src" not in pay[tx2])
+    check("ledger: a bare 5 USDC transfer cited on a GitHub thread is a full check", F.stamp_plan(dict(thread5))["plan"] == "full")
+    check("ledger: a payment tied to nothing, or not verified, is not given a plan",
+          "plan" not in F.stamp_plan(dict(bare5)) and "plan" not in F.stamp_plan({"usdc": 5.0, "host": "x.example.com", "ok": False}))
+    late = F.overdue_email([{"tx": tx, "host": "api.example.com", "hours": 13.0, "usdc": 5.0},
+                            {"tx": tx2, "host": "q.example.com", "hours": 14.0, "usdc": 1.0}])[1]
+    check("reminder: a waiting full check is named as one", late.count("full check, $5") == 1)
+    one = F.judge_receipt({"status": "0x1", "logs": [{"address": F.USDC, "topics": [F.TRANSFER, "0x" + "0" * 24 + payer[2:],
+                                                                                     "0x" + "0" * 24 + F.PAY_TO[2:]], "data": hex(1_000_000)}]})
+    five = F.judge_receipt({"status": "0x1", "logs": [{"address": F.USDC, "topics": [F.TRANSFER, "0x" + "0" * 24 + payer[2:],
+                                                                                      "0x" + "0" * 24 + F.PAY_TO[2:]], "data": hex(5_000_000)}]})
+    check("receipts: $1 is judged as it always was, and $5 is a payment too",
+          one == {"ok": True, "usdc": 1.0, "payer": payer, "reason": None} and five["ok"] and five["usdc"] == 5.0 and F.FEE == 1.0)
+
+
+def test_the_demand_report_says_only_what_the_leaderboard_shows():
+    import submissions as S
+    row = lambda host, **kw: dict({"host": host, "usdc": 180.76, "settlements": 412, "payers": 31, "repeat_payers": 25,
+                                   "top_payer_share": 0.9584, "seller_funded": None, "demand_measured_on": "base"}, **kw)
+    lb = {"last_day": "2026-12-17", "windows": {
+        "30d": {"rows": [row("big.example.com", usdc=9000.5), row("a.example.com"),
+                         row("funded.example.com", seller_funded={"share": 0.9999, "day": "2026-12-03", "wallets": 4}),
+                         row("empty.example.com", usdc=0.0, payers=0, repeat_payers=0, top_payer_share=None, settlements=0),
+                         row("shared.example.com", shared_wallet=True, shared_host_count=3),
+                         row("sol.example.com", demand_measured_on="solana", repeat_payers=0, top_payer_share=None)]},
+        "7d": {"rows": [row("week.example.com", usdc=40.0)]},
+        "1d": {"rows": [row("day.example.com", usdc=4.0)]}}}
+    a = S.demand_report("a.example.com", lb)
+    check("demand report: the figures are the leaderboard's own",
+          a["listed"] and (a["window"], a["rank"], a["of"], a["wallets"], a["repeat"], a["top_share"], a["self_funded"])
+          == ("30d", 2, 6, 31, 25, 0.9584, None) and a["no_outside_buyers"] is False and a["as_of"] == "2026-12-17")
+    ha = S.demand_report_html("a.example.com", a)
+    for must in ("Demand report", "Paying wallets", "<td>31</td>", "Repeat buyers", "<td>25</td>", "Share from the top buyer",
+                 "96% of the dollars", "Share that looks self-funded", "Where it ranks", "#2 of the 6 sellers",
+                 "the last 30 days", "$180.76 in 412 payments", "as of 2026-12-17", "my own test purchases are among them"):
+        check(f"demand report: the block shows {must}", must in ha, ha[:300])
+    check("demand report: it does not say there are no buyers when there are", "no outside buyers" not in ha)
+    check("demand report: two columns", ha.count("<th>") == 2)
+    hf = S.demand_report_html("funded.example.com", S.demand_report("funded.example.com", lb))
+    check("demand report: a day that was all self-funded is said plainly, for that day",
+          "the chain shows no outside buyers.</b>" in hf and "100% on Dec&nbsp;3, 2026" in hf and "Every dollar" in hf)
+    he_ = S.demand_report_html("empty.example.com", S.demand_report("empty.example.com", lb))
+    check("demand report: no paying wallet at all is said plainly", "<b>The chain shows no outside buyers yet.</b>" in he_)
+    check("demand report: a shared address is said to be shared",
+          "an address that 3 hosts share" in S.demand_report_html("shared.example.com", S.demand_report("shared.example.com", lb)))
+    hs = S.demand_report_html("sol.example.com", S.demand_report("sol.example.com", lb))
+    check("demand report: what was not measured is not shown as a zero", "not measured on Solana" in hs and "not measured for this seller" in hs)
+    check("demand report: the longest window that lists the seller is used",
+          S.demand_report("week.example.com", lb)["window"] == "7d" and S.demand_report("day.example.com", lb)["window"] == "1d"
+          and "the last 7 days" in S.demand_report_html("week.example.com", S.demand_report("week.example.com", lb)))
+    gone = S.demand_report("small.example.com", lb)
+    hg = S.demand_report_html("small.example.com", gone)
+    check("demand report: a seller on no list has no figures, and that is all it says",
+          gone == {"listed": False, "as_of": "2026-12-17", "list_size": 6} and "<b>No buyer figures yet.</b>" in hg
+          and "cannot say yet" in hg and "no outside buyers" not in hg and "<table" not in hg)
+    check("demand report: with no leaderboard there is no block", S.demand_report("a.example.com", None) is None
+          and S.demand_report_html("a.example.com", None) == "")
+    check("demand report: no em-dash", "—" not in ha + hf + he_ + hg + hs)
+    build = open(os.path.join(HERE, "build.py")).read()
+    check("demand report: build.py renders it only for a seller whose newest posted check was a full one",
+          "if _subm.has_full_result(_QUEUE_BY_HOST.get(_host)) else \"\")" in build
+          and "_subm.demand_report_html(_host, _subm.demand_report(_host, LB))" in build)
+
+
+def test_built_pages_show_the_two_checks_and_tag_their_links():
+    import re
+    import submissions as S
+    js = open(os.path.join(HERE, "api", "mcp.js")).read()
+    check("mcp: the instructions tag the one-call link and name the full check in one line",
+          "x402/check?host=<hostname>&src=mcp" in js and "A full check is $5 (add &plan=full to that call)" in js)
+    if not _built_after_code():
+        return
+    site = "https://whatagentsbuy.com"
+    for path, src in (("submit/index.html", "submit"), ("pricing/index.html", "pricing")):
+        page = _pub(path)
+        start = page.find('id="two-checks"')
+        block = page[start:start + 9000]
+        check(f"/{src}: the two checks are side by side in one table of three columns",
+              start > 0 and S.plans_table_html() in block and S.plans_table_html().count("<th>") == 3)
+        quick_line = f'<code>GET {site}/x402/check?host=your.host&amp;src={src}</code>'
+        full_line = f'<code>GET {site}/x402/check?host=your.host&amp;plan=full&amp;src={src}</code>'
+        check(f"/{src}: one order line for each check, tagged with the page", quick_line in block and full_line in block, block[:200])
+        check(f"/{src}: then the list of what is never sold, with the fee line",
+              S.never_sold_html() in block and block.find("plantbl") < block.find(full_line) < block.find(html.escape(S.NEVER_SOLD_LEAD)))
+        check(f"/{src}: both prices are on the page", "$1" in block and "$5" in block)
+        check(f"/{src}: no em-dash in the offer", "—" not in block[:block.find(html.escape(S.NEVER_SOLD[-1])) + 80])
+    sub = _pub("submit/index.html")
+    check("/submit: the queue order is said as it now is", "Paid checks first: full checks, then quick checks, each in the order" in sub)
+    check("/submit: the headline and the $1 steps are the ones they were",
+          "<h1>Sell on x402? Get checked for $1.</h1>" in sub and "<b>Send 1 USDC on Base</b>" in sub)
+    pr = _pub("pricing/index.html")
+    check("/pricing: the $1 check keeps its own heading, and the full check has one beside it",
+          "$1: a check of one x402 seller" in pr and "$5: a full check, beside the $1 quick one" in pr)
+    home = _pub("index.html")
+    box = home[home.find('class="sellbox sellcallout"'):home.find("</section>", home.find('class="sellbox sellcallout"'))]
+    check("home: the seller box is the box it was, with no tag on its link", f"<code>{site}/x402/check?host=your.host</code>" in box)
+    check("tags: /about, /bot, llms.txt and the discovery file each carry their own",
+          "x402/check?host=your.host&amp;src=about" in _pub("about/index.html")
+          and "x402/check?host=your.host&amp;src=bot" in _pub("bot/index.html")
+          and "x402/check?host=<hostname of the service>&src=llms" in _pub("llms.txt"))
+    wk = json.load(open(os.path.join(HERE, "public", ".well-known", "x402")))
+    check("tags: /.well-known/x402 tags its link and names the full check in one line",
+          "x402/check?host=<hostname>&src=wellknown ($1)" in wk["instructions"] and "Add &plan=full for the full check ($5)" in wk["instructions"])
+    llms = _pub("llms.txt")
+    line = next((x for x in llms.split("\n") if x.startswith("Full check, $5:")), "")
+    check("llms.txt: one line for the full check, with the whole list and what is never sold",
+          "&plan=full&src=llms" in line and all(x in line for x in S.FULL_INCLUDES) and all(x in line for x in S.NEVER_SOLD))
+    tags = set(re.findall(r"src=([a-z0-9_-]+)", " ".join([sub, pr, _pub("about/index.html"), _pub("bot/index.html"), llms,
+                                                          wk["instructions"], js[js.find("SELL on x402"):][:900]])))
+    check("tags: seven surfaces, seven different tags, each one the paid route will record",
+          {"llms", "mcp", "wellknown", "submit", "pricing", "bot", "about"} <= tags
+          and all(re.fullmatch(r"[a-z0-9_-]{1,24}", t) for t in tags), str(sorted(tags)))
+    checks = json.load(open(os.path.join(HERE, "public", "api", "checks.json")))
+    check("checks.json: every check carries its plan, and the file carries both prices",
+          checks["checks"] and all(c.get("plan") in ("quick", "full") for c in checks["checks"])
+          and checks["plans"]["quick"]["usdc"] == 1.0 and checks["plans"]["full"]["usdc"] == 5.0
+          and checks["plans"]["full"]["includes"] == S.FULL_INCLUDES)
+    rows = S.load()
+    want = {(c.get("post")): S.plan_of(c) for r in rows for c in [r] + list(r.get("earlier") or []) if c.get("post")}
+    check("checks.json: each plan is the one on the queue row that names the post",
+          all(c["plan"] == want.get(c["id"], "quick") for c in checks["checks"]))
+    subs = json.load(open(os.path.join(HERE, "public", "api", "submissions.json")))
+    check("submissions.json: both prices, and the $1 block as it was",
+          subs["fee"]["usdc"] == 1.0 and subs["plans"]["quick"]["usdc"] == 1.0 and subs["plans"]["full"]["usdc"] == 5.0)
+    oa = json.load(open(os.path.join(HERE, "public", "openapi.json")))
+    params = {p["name"]: p for p in oa["paths"]["/x402/check"]["get"]["parameters"]}
+    check("openapi: the check route lists the plan", params.get("plan", {}).get("schema", {}).get("enum") == ["quick", "full"])
+    # the mark and the report belong to a posted full check; a quick check's page shows neither
+    for r in rows:
+        if not (r.get("fee") and S.has_result(r)):
+            continue
+        p = os.path.join(HERE, "public", "s", r["host"], "index.html")
+        if not os.path.exists(p):
+            continue
+        page = open(p, encoding="utf-8").read()
+        body = page[page.find("<article"):]
+        check(f"seller page {r['host']}: the Full check mark and the demand report show only for a full check",
+              ('class="fulltag"' in body) == S.has_full_result(r) and ('id="demand-report"' in body) == S.has_full_result(r))
 
 
 if __name__ == "__main__":

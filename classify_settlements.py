@@ -78,8 +78,8 @@ def main():
     topics = [sweep.topic_for(x) for x in addrs]
     batches = [topics[i:i + sweep.ADDR_BATCH] for i in range(0, len(topics), sweep.ADDR_BATCH)]
     url, tip = sweep.pick_rpc(sample_topics=batches[0] if batches else None)
-    span = int(a.hours * 3600 / sweep.BLOCK_SECONDS)
-    lo, hi = tip - span, tip
+    lo, _ = sweep.start_block_for_hours(url, tip, a.hours)   # real timestamps, not a block-time guess
+    hi = tip
     print(f"{len(addrs):,} seller addresses (burn/mint excluded), endpoint {url}")
 
     W = sweep.WINDOW_BLOCKS

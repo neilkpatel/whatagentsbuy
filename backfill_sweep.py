@@ -35,7 +35,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sweep import (USDC_BASE, TRANSFER, UA, RPCS, WINDOW_BLOCKS, ADDR_BATCH,
+from sweep import (USDC_BASE, TRANSFER, UA, RPCS, WINDOW_BLOCKS, ADDR_BATCH, find_block,
                    jrpc, topic_for, decode, decode_out, HIST, DATA)
 
 # Endpoints proven to serve ARCHIVE getLogs (publicnode 403s on old ranges,
@@ -67,7 +67,8 @@ def usable_endpoints():
 
 
 _ts_cache = {}
-BLOCKS_PER_DAY = 43_200  # Base: 2s blocks, 86400/2. Verified exact against chain.
+# No blocks-per-day constant: Base went from 2 s to 0.2 s blocks on 11/5/26, so a day is
+# 43,200 blocks before that and 432,000 after. Day boundaries come from timestamps.
 
 
 def block_ts(endpoints, n):
@@ -93,52 +94,33 @@ def block_ts(endpoints, n):
     raise RuntimeError(f"cannot read block {n}: {str(last)[:120]}")
 
 
-def block_at(endpoints, target_ts, tip):
-    """First block at or after target_ts, by estimate then short bisect.
-
-    Used ONCE to anchor. Base's cadence is exact enough that later day
-    boundaries are derived as anchor + 43200*n and merely spot-checked, which
-    is what keeps this inside the rate limits.
-    """
-    est = tip - int((block_ts(endpoints, tip) - target_ts) / 2)
-    lo, hi = max(1, est - 10_000), min(tip, est + 10_000)
-    if block_ts(endpoints, lo) > target_ts:
-        lo = max(1, lo - 200_000)
-    if block_ts(endpoints, hi) < target_ts:
-        hi = min(tip, hi + 200_000)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if block_ts(endpoints, mid) < target_ts:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
+def block_at(endpoints, target_ts, tip, lo_hint=None):
+    """First block whose timestamp is >= target_ts, from real timestamps via
+    sweep.find_block (interpolation + bisection: a few cached calls), so any
+    block time, or a change of block time inside the range, is handled.
+    `lo_hint` is a block known to be before the target (e.g. the previous day's
+    start) and only narrows the search."""
+    ts_of = lambda n: block_ts(endpoints, n)
+    if lo_hint is not None and ts_of(lo_hint) < target_ts:
+        lo = lo_hint
+    else:
+        lo = max(1, tip - int((ts_of(tip) - target_ts) / 0.05) - 1)
+        if ts_of(lo) >= target_ts:
+            lo = 1
+    return find_block(ts_of, target_ts, lo, tip)
 
 
 def day_bounds(endpoints, date_str, anchor, tip):
-    """[start, end] blocks for a UTC day, derived from the anchor and verified.
-
-    Derivation is arithmetic (exact 2s cadence); the verification is one call.
-    If the chain has drifted from the ideal cadence, correct by the observed
-    offset rather than trusting the arithmetic. An off-by-1000 boundary would
-    silently move ~30 minutes of settlement between two days.
-    """
+    """[start, end] blocks for a UTC day: start = first block at/after 00:00,
+    end = one before the first block at/after the next 00:00. Both found from
+    timestamps, so consecutive days abut exactly whatever the block time is.
+    (Until 11/16/26 this assumed 2 s blocks; after Base's 11/5 switch to 0.2 s
+    that made a backfilled 'day' 2.4 hours.)"""
     day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     t0, t1 = int(day.timestamp()), int((day + timedelta(days=1)).timestamp())
-    a_block, a_ts = anchor
-    start = a_block + (t0 - a_ts) // 2
-    ts = block_ts(endpoints, start)
-    if ts != t0:                       # correct any cadence drift, then re-check
-        start += (t0 - ts) // 2
-        ts = block_ts(endpoints, start)
-        while ts < t0:
-            start += 1
-            ts = block_ts(endpoints, start)
-        while ts > t0 and block_ts(endpoints, start - 1) >= t0:
-            start -= 1
-            ts = block_ts(endpoints, start)
-    end = start + (t1 - t0) // 2 - 1
-    end = min(end, tip)
+    hint = anchor[0] if anchor and anchor[1] <= t0 else None
+    start = block_at(endpoints, t0, tip, lo_hint=hint)
+    end = min(block_at(endpoints, t1, tip, lo_hint=start) - 1, tip)
     return start, end
 
 

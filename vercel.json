@@ -12,6 +12,10 @@
   {
    "source": "/api/(.*).json",
    "headers": [{ "key": "access-control-allow-origin", "value": "*" }]
+  },
+  {
+   "source": "/.well-known/security.txt",
+   "headers": [{ "key": "content-type", "value": "text/plain; charset=utf-8" }]
   }
  ],
  "rewrites": [
@@ -42,6 +46,28 @@
     {
      "type": "host",
      "value": "www.whatagentsbuy.com"
+    }
+   ],
+   "destination": "https://whatagentsbuy.com/:path*",
+   "permanent": true
+  },
+  {
+   "source": "/",
+   "has": [
+    {
+     "type": "host",
+     "value": "touchstone.neilkpatel.com"
+    }
+   ],
+   "destination": "https://whatagentsbuy.com/",
+   "permanent": true
+  },
+  {
+   "source": "/:path*",
+   "has": [
+    {
+     "type": "host",
+     "value": "touchstone.neilkpatel.com"
     }
    ],
    "destination": "https://whatagentsbuy.com/:path*",

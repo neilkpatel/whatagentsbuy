@@ -21,10 +21,13 @@ Every harsh finding is verified before it is published. Several early accusation
 
 `api/mcp.js` is a stateless, dependency-free MCP server (streamable HTTP, no auth, no payment) that exposes the measurements as tools an agent calls before it pays:
 
-- `preflight(url)` — the one pre-payment verdict; `detail:true` adds the full payment-safety read.
-- `find_api(task)` — discover a payable API for a task, proven-accurate sellers ranked first.
-- `most_accurate(category)` — rank an objective category by how close each seller's returned value is to a primary source.
-- `get_service`, `search_services`, `top_services`, `list_traps`, `market_summary`.
+- `check_before_paying(url)`: the one pre-payment verdict (CLEAR / HOLD / ABORT / UNRATED, with a confidence tier).
+- `find_api(task)`: discover a payable API for a task; every result carries its verdict.
+- `look_up_seller(host)`: everything measured about one seller, including any published check.
+- `rank_by_accuracy(category)`: rank an objective category by how close each seller's value is to a primary source.
+- `rank_sellers`, `market_size`, `known_payment_traps`.
+
+Older tool names (`preflight`, `get_service`, `top_services`, `most_accurate`, `list_traps`, `market_summary`) still work.
 
 Add it with:
 
@@ -49,6 +52,19 @@ build.py             # everything to a static site
 
 The `*_shootout.py` scripts buy the same thing from every seller in a category (email validation, gas, WHOIS, price, weather) and publish the contrast.
 
+## Getting a service checked
+
+Sellers file the [submission form](https://github.com/neilkpatel/whatagentsbuy/issues/new?template=seller-submission.yml) or order in one call:
+
+```
+GET https://whatagentsbuy.com/x402/check?host=your.host              # quick check, $1: up to 3 routes
+GET https://whatagentsbuy.com/x402/check?host=your.host&plan=full    # full check, $5: up to 10 routes, a re-test after a fix
+```
+
+Free submissions go on the free list at [whatagentsbuy.com/submit](https://whatagentsbuy.com/submit) and are bought in order. Paid checks are bought first. Only test calls of $0.10 or less are bought, the result is published whatever it is, and the fee pays for the check, never for the grade.
+
+**How the issues here are handled.** Every submission gets a reply within hours. Labels show where each one stands: `free list`, `paid check`, `checked`, `discussion`. A thread closes when its result is posted, or after 14 quiet days on the free list, with a note; its place on the list does not change, and it can be reopened any time.
+
 ## Tests
 
 ```
@@ -60,9 +76,9 @@ Both run in CI on every push, and `tests.py` runs at three gates locally: before
 
 ## Author
 
-Neil K. Patel — [neilkpatel.com](https://www.neilkpatel.com/) · [LinkedIn](https://www.linkedin.com/in/neilkiranpatel/)
+Neil K. Patel · [neilkpatel.com](https://www.neilkpatel.com/) · [LinkedIn](https://www.linkedin.com/in/neilkiranpatel/)
 
-Feedback and corrections are welcome on LinkedIn.
+Feedback and corrections are welcome as an issue here, or through the form at [whatagentsbuy.com/contact](https://whatagentsbuy.com/contact).
 
 ## License
 

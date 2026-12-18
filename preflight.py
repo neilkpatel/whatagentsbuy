@@ -10,11 +10,21 @@ build.py looks up the per-host inputs and calls verdict(); the tests call it wit
 fixtures.
 
 THE INVARIANT THAT MATTERS MOST: a red (ABORT) fires ONLY from evidence that
-money or goods actually went wrong, a payTo that disagrees with the listing, a
-phantom paywall, or a reverified severe underdeliver. A soft signal (weak demand,
-reselling free data, a price mismatch on its own) never turns a light red. That
-is verify-before-accusing, and test_preflight_red_only_from_hard_evidence
-enforces it.
+money or goods actually went wrong, a payTo that disagrees with the listing AND
+that nothing explains, a phantom paywall, or a reverified severe underdeliver. A
+soft signal (weak demand, reselling free data, a price mismatch on its own) never
+turns a light red. That is verify-before-accusing, and
+test_preflight_red_only_from_hard_evidence enforces it.
+
+Two rules Neil set on 12/17/26, after a re-test of every red light:
+  - A payTo that differs from the directory is YELLOW when the seller's own
+    catalogue names the live address, or its other routes still match their
+    listings. That is what a wallet change looks like (api.paxiom.org: one route
+    of four, moved to a wallet the seller demonstrably controls, read ABORT beside
+    "delivered 3 of 3"). A mismatch with no such backing stays red.
+  - A seller this site has graded D or F is at least YELLOW, with the grade
+    linked. Before, the grades were not an input at all: api.jarvisclaw.ai, graded
+    F for charging twice and delivering nothing, read CLEAR.
 """
 
 SHAPE_TYPES = {"string", "number", "integer", "boolean", "null", "array", "object", "unknown"}
@@ -75,23 +85,124 @@ def probe_signals(checks, phantom, rotates_payto=None):
     Allium and Browserbase, wear a false ABORT.
     """
     cs = [c for c in (checks or []) if not c.get("inconclusive")]
-    price_pairs = [c for c in cs
-                   if c.get("adv_amount") is not None and c.get("live_amount") is not None]
-    price_mism = any(
-        abs(c["adv_amount"] - c["live_amount"]) / max(c["adv_amount"], c["live_amount"], 1e-12) > 0.02
-        for c in price_pairs)
-    payto_pairs = [c for c in cs if (c.get("adv_payto") or "") and (c.get("live_payto") or "")]
-    payto_mism = any(c["adv_payto"].lower() != c["live_payto"].lower() for c in payto_pairs)
+    price_pairs = [r for r in (price_agrees(c) for c in cs) if r is not None]
+    price_mism = any(r is False for r in price_pairs)
+    payto_reads = [payto_agrees(c) for c in cs]
+    payto_pairs = [p for p in payto_reads if p is not None]
+    payto_mism = any(p is False for p in payto_pairs)
     if rotates_payto:
         payto = None                      # listing comparison does not apply
     else:
         payto = False if payto_mism else (True if payto_pairs else None)
-    return {
+    out = {
         "price_ok": False if price_mism else (True if price_pairs else None),
         "payto_ok": payto,
         "phantom": bool(phantom),
         "rotates_payto": bool(rotates_payto),
     }
+    # Is the mismatch backed by anything? (12/17/26.) Either some other route of the same seller still
+    # matches its listing, or the seller's own catalogue names the live address on every route that
+    # differs (`own_names_live`, written by the probe). The key is present only when it applies.
+    if payto is False:
+        mism = [c for c, p in zip(cs, payto_reads) if p is False]
+        routes = any(p is True for p in payto_reads)
+        catalogue = bool(mism) and all(c.get("own_names_live") is True for c in mism)
+        if routes or catalogue:
+            out["payto_explained"] = ("both" if routes and catalogue else "routes" if routes else "catalogue")
+    return out
+
+
+# Network names the same chain goes by. A listing may say "base" where the live quote says "eip155:8453".
+NETWORK_ALIASES = {
+    "base": "eip155:8453", "base-mainnet": "eip155:8453", "base-sepolia": "eip155:84532",
+    "ethereum": "eip155:1", "mainnet": "eip155:1", "optimism": "eip155:10", "bsc": "eip155:56",
+    "polygon": "eip155:137", "arbitrum": "eip155:42161", "avalanche": "eip155:43114", "sei": "eip155:1329",
+    "solana": "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp", "solana-mainnet": "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp",
+}
+
+
+def _accept_pairs(c, side):
+    """Every (network, address) one side names for a checked route. New probe rows carry the whole list
+    (`adv_accepts` / `live_accepts`); rows written before 12/17/26 carry one address and no network."""
+    full = c.get(side + "_accepts")
+    if full:
+        out = []
+        for row in full:
+            try:
+                net, addr = row[0], row[1]
+            except Exception:
+                continue
+            if addr:
+                n = str(net or "").strip().lower()
+                out.append((NETWORK_ALIASES.get(n, n), str(addr).strip().lower()))
+        if out:
+            return out
+    one = c.get(side + "_payto")
+    return [("", str(one).strip().lower())] if one else []
+
+
+def _prices(c, side):
+    """Every (network, price in dollars) one side names for a checked route. Rows since 12/17/26 carry the
+    price of each accept as the third item of `adv_accepts` / `live_accepts`; older rows carry one price."""
+    out = []
+    for row in c.get(side + "_accepts") or []:
+        try:
+            if len(row) > 2 and row[2] is not None:
+                n = str(row[0] or "").strip().lower()
+                out.append((NETWORK_ALIASES.get(n, n), float(row[2])))
+        except (TypeError, ValueError):
+            continue
+    if not out and c.get(side + "_amount") is not None:
+        out = [("", c[side + "_amount"])]
+    return out
+
+
+def price_agrees(c, tol=0.02):
+    """Is the live price one the listing names? True, False, or None when a side has no price.
+
+    The twin of payto_agrees, for the same reason: a quote lists several ways to pay and the probe kept only
+    the first. On a network both sides name, some listed price there must be within `tol` of some live price
+    there, on every such network. With no network in common, any listed price near any live price agrees."""
+    listed, live = _prices(c, "adv"), _prices(c, "live")
+    if not listed or not live:
+        return None
+    near = lambda a, b: abs(a - b) / max(a, b, 1e-12) <= tol
+    nets = {n for n, _ in listed if n} & {n for n, _ in live if n}
+    if nets:
+        return all(any(near(a, b) for n1, a in listed if n1 == net for n2, b in live if n2 == net) for net in nets)
+    return any(near(a, b) for _, a in listed for _, b in live)
+
+
+def _address_kind(addr):
+    return "evm" if addr.startswith("0x") and len(addr) == 42 else "other"
+
+
+def payto_agrees(c):
+    """Does the live quote pay an address the listing names? True, False, or None when nothing is comparable.
+
+    A quote is a LIST of ways to pay (`accepts`): the same seller on Base and on Solana names two addresses, and
+    the order is the seller's to choose. Until 12/17/26 the probe kept the first priceable accept on each side
+    and compared those two strings. A re-test of all 236 red lights that day found 50 sellers wearing an ABORT
+    for it: listed under their Solana address, quoting Base first, the listed address sitting in the same quote.
+
+    The rule now. Where the listing and the live quote both name a network, the addresses on THAT network must
+    overlap, on every such network (a Base address that changed is not excused by a Solana one that did not).
+    Where they share no network label, compare by kind of address (EVM against EVM, anything else against
+    anything else): a shared kind with no address in common is a mismatch. No shared kind means the listing does
+    not cover the rail the quote offers, which is not measurable and is never a mismatch."""
+    listed, live = _accept_pairs(c, "adv"), _accept_pairs(c, "live")
+    if not listed or not live:
+        return None
+    nets = ({n for n, _ in listed if n} & {n for n, _ in live if n})
+    if nets:
+        return all({a for n, a in listed if n == net} & {a for n, a in live if n == net} for net in nets)
+    reads = []
+    for kind in ("evm", "other"):
+        l = {a for _, a in listed if _address_kind(a) == kind}
+        v = {a for _, a in live if _address_kind(a) == kind}
+        if l and v:
+            reads.append(bool(l & v))
+    return all(reads) if reads else None
 
 
 def _settled(r):
@@ -104,12 +215,14 @@ def _settled(r):
         return False
 
 
-def verdict(host, probe, receipts, lb, free_cat=None):
+def verdict(host, probe, receipts, lb, free_cat=None, grades=None, charged_errors=None, renamed_urls=None):
     """The pure Preflight verdict. All inputs already looked up:
       probe:    {price_ok, payto_ok, phantom} or None  (free 402 checks)
       receipts: list of this host's receipt dicts       (paid delivery/accuracy)
       lb:       this host's leaderboard row or None      (on-chain demand)
       free_cat: free_category(text) result or None
+      grades:   this site's published letter grades of the host, each
+                {grade, title, url, date}, or None
     Returns the verdict dict rendered to /api/preflight.json and the seller badge.
     """
     host = (host or "").lower().replace("www.", "").split("/")[0]
@@ -126,10 +239,18 @@ def verdict(host, probe, receipts, lb, free_cat=None):
     inconclusive = [r for r in recs if r["verdict"]["status"] not in CONCLUSIVE]
     free_concl = [r for r in recs if not _settled(r) and r["verdict"]["status"] in CONCLUSIVE]
     shorts = [r for r in paid_recs if r["verdict"]["status"] == "short"]
-    severe = [r for r in shorts if r["kind"] == "delivery"
+    delivered = [r for r in paid_recs if r["verdict"]["status"] == "delivered"]
+    # 12/18/26 (Neil: "real answer under diff field name yellow at worst"): a short on a route that a LATER paid
+    # call delivered in full is history; a short whose raw answer was read by hand as real data under other field
+    # names (renamed_urls) is a yellow shape mismatch, never the red "returned none of its promised fields".
+    _url = lambda r: (r.get("seller") or {}).get("url")
+    superseded = [r for r in shorts if any(_url(d) == _url(r) and str(d.get("ts") or "") > str(r.get("ts") or "")
+                                           for d in delivered)]
+    live_shorts = [r for r in shorts if r not in superseded]
+    renamed = [r for r in live_shorts if _url(r) in (renamed_urls or ())]
+    severe = [r for r in live_shorts if r not in renamed and r["kind"] == "delivery"
               and len(r["promise"].get("fields") or []) >= 2
               and len(r["delivery"].get("missing") or []) == len(r["promise"]["fields"])]
-    delivered = [r for r in paid_recs if r["verdict"]["status"] == "delivered"]
     accurate = [r for r in paid_recs if r["kind"] == "accuracy" and r["verdict"]["status"] == "accurate"]
     offs = [r for r in paid_recs if r["kind"] == "accuracy" and r["verdict"]["status"] == "off"]
     # Probe signals are tri-state (see probe_signals): True and False are
@@ -141,7 +262,17 @@ def verdict(host, probe, receipts, lb, free_cat=None):
 
     # RED: money would go somewhere wrong, or paid-for goods did not arrive at all
     if probe and probe.get("payto_ok") is False:
-        reasons.append(("red", "Its live payment address does not match its listing. Money would go to an address the directory does not name."))
+        _why = {"routes": "its other routes still match their listings",
+                "catalogue": "its own published catalogue names the live address",
+                "both": "its own published catalogue names the live address and its other routes still match their listings",
+                }.get(probe.get("payto_explained"))
+        if _why:
+            reasons.append(("yellow", "Its live payment address differs from its directory listing on at least one "
+                                      f"route, but {_why}. That is what a wallet change looks like, and a directory "
+                                      "updates a listing only when a payment settles there. Read the payTo from the "
+                                      "live 402 and confirm it before paying."))
+        else:
+            reasons.append(("red", "Its live payment address does not match its listing. Money would go to an address the directory does not name."))
     if probe and probe["phantom"]:
         reasons.append(("red", "Phantom paywall: it returns a priced 402 for routes that cannot exist, which "
                                "means its payment middleware runs before route validation. A quote is not "
@@ -150,10 +281,52 @@ def verdict(host, probe, receipts, lb, free_cat=None):
     if severe:
         reasons.append(("red", f"Paid in full and returned none of its {len(severe[0]['promise']['fields'])} promised fields, confirmed on two calls."))
     # YELLOW: pay, but verify
+    # Our own published grade, when it is a D or an F. The worst one, and the newest of those.
+    low_grades = sorted((g for g in (grades or []) if str(g.get("grade") or "").strip().upper()[:1] in ("D", "F")),
+                        key=lambda g: (0 if str(g["grade"]).strip().upper().startswith("F") else 1, str(g.get("date") or "")),
+                        reverse=False)
+    if low_grades:
+        _fs = [g for g in low_grades if str(g["grade"]).strip().upper().startswith("F")] or low_grades
+        _g = max(_fs, key=lambda g: str(g.get("date") or ""))
+        reasons.append(("yellow", f'We graded this seller {str(_g["grade"]).strip()}'
+                                  + (f' on {_g["date"]}' if _g.get("date") else "")
+                                  + f' after paying it: "{_g.get("title", "")}" {_g.get("url", "")}'.rstrip()))
+    # Paid, and answered with an error and no data, while the payment settled on chain (12/17/26). Not a
+    # confirmed fault yet, so yellow and not red: a second round decides. charged_errors = {"n", "date", "url"}.
+    if charged_errors and charged_errors.get("n") and charged_errors.get("cleared"):
+        # 12/18/26: fixed and bought again. The errors stay on the record; they are no longer a warning.
+        _n, _c = charged_errors["n"], charged_errors["cleared"]
+        reasons.append(("info", (f'We paid this seller {_n} time{"s" if _n != 1 else ""}'
+                                 + (f' on {charged_errors["date"]}' if charged_errors.get("date") else "")
+                                 + " and each call answered an error with no data, while each payment settled on chain. "
+                                 + f'It has since fixed the fault: the same request{"s" if _c.get("n", 1) != 1 else ""} '
+                                 + f'delivered when we bought {"them" if _c.get("n", 1) != 1 else "it"} again on {_c.get("date")}. '
+                                 + (charged_errors.get("url") or "")).rstrip()))
+    elif charged_errors and charged_errors.get("n"):
+        _n = charged_errors["n"]
+        _head = (f'We paid this seller {_n} time{"s" if _n != 1 else ""}'
+                 + (f' on {charged_errors["date"]}' if charged_errors.get("date") else "")
+                 + " and each call answered an error with no data, while each payment settled on chain. ")
+        if (charged_errors.get("rounds") or 1) >= 2:
+            # A second purchase, made later, failed the same way: confirmed, so red (12/17/26).
+            reasons.append(("red", (_head + "A second round, made later, was charged and failed the same way. "
+                                    + (charged_errors.get("url") or "")).rstrip()))
+        else:
+            reasons.append(("yellow", (_head + "Not yet confirmed by a second round. "
+                                       + (charged_errors.get("url") or "")).rstrip()))
     if probe and probe.get("price_ok") is False:
         reasons.append(("yellow", "Its live quote disagrees with its listing. Budget from the live 402, never from the listing."))
-    if shorts and not severe:
-        reasons.append(("yellow", f"Underdelivered on {len(shorts)} paid call(s): a real response missing promised fields, confirmed on two calls."))
+    _plain = [r for r in live_shorts if r not in renamed and r not in severe]
+    if _plain and not severe:
+        reasons.append(("yellow", f"Underdelivered on {len(_plain)} paid call(s): a real response missing promised fields, confirmed on two calls."))
+    if renamed:
+        reasons.append(("yellow", f"Paid and got a real answer on {len(renamed)} call(s), but not in the shape its listing "
+                                  "promises: the promised fields came back under other names or in another layout, "
+                                  "confirmed on two calls. Check the response shape before relying on its listing."))
+    for r in superseded:
+        _when = [str(d.get("ts") or "")[:10] for d in delivered if _url(d) == _url(r) and str(d.get("ts") or "") > str(r.get("ts") or "")]
+        reasons.append(("info", f"A paid call to {_url(r)} came back short on {str(r.get('ts') or '')[:10]}; the same route "
+                                f"delivered in full when we bought it again on {max(_when)}."))
     if offs:
         reasons.append(("yellow", f"Returned a number outside tolerance against a primary source on {len(offs)} paid check(s)."))
     # GOOD: positive, MEASURED evidence only. An unmeasured signal never
@@ -205,7 +378,7 @@ def verdict(host, probe, receipts, lb, free_cat=None):
         if first and last and first != last:
             try:
                 from datetime import date as _date
-                span = (_date.fromisoformat(last) - _date.fromisoformat(first)).days
+                span = (_date.fromisoformat(str(last)[:10]) - _date.fromisoformat(str(first)[:10])).days
             except Exception:
                 span = None
         latest = max((r for r in (paid_recs or recs) if r.get("ts")), key=lambda r: r["ts"], default=None)
@@ -214,8 +387,10 @@ def verdict(host, probe, receipts, lb, free_cat=None):
         age_days = None
         if last:
             try:
+                # The first ten characters: a receipt's date has been written both as a day and as a day
+                # with a time, and the second form made this fail silently, so the age was never shown.
                 from datetime import date as _date
-                age_days = (_date.today() - _date.fromisoformat(last)).days
+                age_days = (_date.today() - _date.fromisoformat(str(last)[:10])).days
             except Exception:
                 age_days = None
         history = {
@@ -237,7 +412,7 @@ def verdict(host, probe, receipts, lb, free_cat=None):
                 f"wallet: {len(delivered)} delivered in full, {len(accurate)} graded accurate, {len(shorts)} "
                 f"underdelivered. This verdict is built on spend, not a probe of its paywall."))
 
-    has_data = bool(probe or recs or lb)
+    has_data = bool(probe or recs or lb or low_grades or (charged_errors and charged_errors.get("n")))
     has_red = any(l == "red" for l, _ in reasons)
     has_yellow = any(l == "yellow" for l, _ in reasons)
     has_good = any(l == "good" for l, _ in reasons)
@@ -262,6 +437,11 @@ def verdict(host, probe, receipts, lb, free_cat=None):
     # 70 hosts once wore it off receipts that were all inconclusive and 102 off
     # receipts that never settled a payment; existence of a record is not
     # evidence, its conclusiveness is.
+    # "not yet paid" was written here for a seller the reasons above said we HAD paid: eight verdicts on
+    # 12/17/26 read "We have paid this seller 1 time" beside "not yet paid" (agent402.tools). A payment
+    # that settled without a result we could judge is a payment, and is said as one.
+    _paid_note = ("not yet paid" if not paid_recs else
+                  f"paid {len(paid_recs)} time{'s' if len(paid_recs) != 1 else ''}, with no result we could judge")
     if conclusive_paid:
         confidence = "verified"
         _fresh = ""
@@ -276,11 +456,11 @@ def verdict(host, probe, receipts, lb, free_cat=None):
                             f"with a conclusive result{_fresh}")
     elif probe_measured:
         confidence = "checked"
-        confidence_basis = "free live checks only (live price and payTo vs the listing); not yet paid"
+        confidence_basis = f"free live checks only (live price and payTo vs the listing); {_paid_note}"
     elif probe:
         confidence = "unproven"
         confidence_basis = ("answered a live probe, but neither its price nor its payment address "
-                            "could be measured against the listing; not yet paid")
+                            f"could be measured against the listing; {_paid_note}")
     elif recs:
         confidence = "unproven"
         confidence_basis = (f"{len(recs)} recorded attempt{'s' if len(recs) != 1 else ''}, but none "

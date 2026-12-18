@@ -94,10 +94,35 @@ def check_market_json():
     return m
 
 
+# Days with no settlement file at all, known and named: the sweep did not run from 10/3 to 10/25/26 (every
+# free Base node was refusing it). A missed rolling window cannot be recovered without an archive node, and
+# the charts draw these days as spaces. Any missing day NOT on this list is a new gap and fails the check.
+KNOWN_GAPS = {f"2026-10-{d:02d}" for d in range(3, 26)}
+
+
+def held_out_days():
+    """The days the published market series marks untrusted, so they are drawn as holes and kept out of every
+    headline. A file whose sweep window was short is acceptable exactly when its day is on this list."""
+    try:
+        return set(json.load(open(os.path.join(DATA, "market.json"))).get("days_untrusted") or [])
+    except (OSError, ValueError):
+        return set()
+
+
+def unexpected_gaps(dates):
+    """Missing days between the first and the last tape day, leaving out the known, named gap."""
+    span = sorted(datetime.strptime(x, "%Y-%m-%d").date() for x in dates if x)
+    if not span:
+        return []
+    want = {span[0] + timedelta(days=i) for i in range((span[-1] - span[0]).days + 1)}
+    return sorted(str(x) for x in (want - set(span)) if str(x) not in KNOWN_GAPS)
+
+
 def check_tape():
     files = sorted(f for f in glob.glob(os.path.join(HIST, "settlements_*.json"))
                    if "solana" not in os.path.basename(f))
     ok("settlement tape present", len(files) > 0, f"{len(files)} files")
+    held_out = held_out_days()
 
     dates = []
     for f in files:
@@ -116,15 +141,29 @@ def check_tape():
         bad = [a for a in by if a.lower() in BURN]
         ok(f"{date}: no burn address in tape", not bad, f"{bad}")
 
+        # The 11/6-11/16 incident: Base went from 2 s to 0.2 s blocks and a fixed
+        # 43,200-block "day" covered 2.4 hours, a fake 90% crash that went live.
+        # From that day on, a day must be a timestamp-bounded backfill or a sweep
+        # whose window was MEASURED at its full length.
+        if date and date >= "2026-11-06":
+            meta = d.get("meta") or {}
+            measured = meta.get("window_hours_measured")
+            full = meta.get("backfilled") or (measured is not None
+                                               and measured >= (d.get("hours") or 24) - 0.1)
+            # 12/16/26: a short window is acceptable only when the published series holds the day out
+            # (market.py asks the same question and marks it untrusted). It must never be published as a day.
+            ok(f"{date}: swept window covers the whole day, or the day is held out of the published series",
+               full or date in held_out,
+               (f"measured {measured}h" if measured is not None else "window never measured (pre-11/16 code)")
+               + ", and the published series counts it as a real day")
+
     # Gaps are legitimate (a missed sweep cannot be recovered from a rolling
     # window) but they must be visible, because a chart with a hole in it and a
     # chart of a market that stopped look identical.
     if dates:
-        span = [datetime.strptime(x, "%Y-%m-%d").date() for x in dates if x]
-        want = {span[0] + timedelta(days=i) for i in range((span[-1] - span[0]).days + 1)}
-        missing = sorted(str(x) for x in (want - set(span)))
-        ok("tape has no gaps", not missing,
-           f"missing {', '.join(missing)} (known and acceptable if named on the page)")
+        missing = unexpected_gaps(dates)
+        ok("tape has no gaps beyond the known, named one", not missing,
+           f"missing {', '.join(missing)} (not in KNOWN_GAPS: a new gap)")
 
 
 def check_inputs_fresh():
@@ -364,6 +403,31 @@ def check_renders():
        "the page is telling visitors live data is unavailable")
 
 
+FAILING = os.path.expanduser("~/.config/whatagentsbuy/healthcheck_failing.txt")
+_DAY_PREFIX = re.compile("^[0-9]{4}-[0-9]{2}-[0-9]{2}: ")
+
+
+def failing_summary(problems):
+    """Which checks failed, by name, most common first: "swept window covers the whole day x11; tape has no
+    gaps x1". The day is dropped from the name so eleven days of one problem read as one problem. The daily job
+    puts this line in its alert, so a NEW kind of failure is a new alert instead of hiding behind an old one."""
+    names = {}
+    for p in problems:
+        n = _DAY_PREFIX.sub("", p.split(" :: ")[0]).strip()
+        names[n] = names.get(n, 0) + 1
+    return "; ".join(f"{n} x{c}" for n, c in sorted(names.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _note_failing(problems):
+    """Keep the summary file in step with this run: written when something failed, emptied when nothing did."""
+    try:
+        os.makedirs(os.path.dirname(FAILING), exist_ok=True)
+        with open(FAILING, "w") as fh:
+            fh.write((failing_summary(problems) + "\n") if problems else "")
+    except OSError:
+        pass          # the check's own exit code is what matters
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--local", action="store_true", help="skip live checks")
@@ -383,7 +447,9 @@ def main():
         print(f"HEALTHCHECK FAILED: {len(_problems)} of {_checks} checks\n")
         for p in _problems:
             print(f"  - {p}")
+        _note_failing(_problems)
         return 1
+    _note_failing([])
     if not args.quiet:
         print(f"healthcheck ok: {_checks} checks passed")
     return 0

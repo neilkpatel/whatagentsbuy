@@ -21,9 +21,29 @@ import json, os, random, re, string, sys, time, urllib.error, urllib.parse, urll
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
+import preflight   # pure rules; payto_agrees is the ONE place a listing is compared with a live quote
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
-UA = {"User-Agent": "touchstone-probe/0.1 (+https://touchstone.neilkpatel.com) quality-review-bot"}
+# 12/16/26: the tag every seller sees in its logs once a day. It named the old address; it now names the
+# page written for the people who look the bot up.
+UA = {"User-Agent": "whatagentsbuy-probe/0.2 (+https://whatagentsbuy.com/bot) independent-x402-review-bot"}
+UA_HOME = "whatagentsbuy-probe/0.2 (+https://whatagentsbuy.com) independent-x402-review-bot"
+
+
+def name_the_bot_page_only_if_it_is_live():
+    """The name tag sends sellers to /bot. If that page is not being served (it was built on a day the deploy
+    was refused), name the front page instead, so nobody who looks the bot up lands on a missing page. Called
+    once at the start of a run, never at import."""
+    try:
+        req = urllib.request.Request("https://whatagentsbuy.com/bot", headers={"User-Agent": UA_HOME})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            live = r.status == 200
+    except Exception:
+        live = False
+    if not live:
+        UA["User-Agent"] = UA_HOME
+    return live
 # The zero/dead address is never a real payTo. A 402 that quotes it is a broken or
 # placeholder challenge; recording it once mapped every USDC burn on chain to the
 # seller that returned it. Never store it as a payment address.
@@ -130,7 +150,16 @@ def http(url, method="GET", body=None, timeout=TIMEOUT):
 
 def parse_quote(status, headers, text):
     """Pull an amount (USD float), payTo and network out of a 402 response."""
-    out = {"amount": None, "payTo": None, "network": None, "schema": False, "raw": False}
+    out = {"amount": None, "payTo": None, "network": None, "schema": False, "raw": False, "accepts_all": []}
+
+    def keep_all(accepts):
+        """Every (network, address) the quote offers, not only the one we price. See preflight.payto_agrees."""
+        for a in accepts if isinstance(accepts, list) else []:
+            if isinstance(a, dict):
+                addr = a.get("payTo") or a.get("recipient")
+                row = [a.get("network"), addr, _accept_usd(a)]
+                if addr and row not in out["accepts_all"]:
+                    out["accepts_all"].append(row)
     blob = None
     try:
         blob = json.loads(text)
@@ -140,6 +169,7 @@ def parse_quote(status, headers, text):
     if isinstance(blob, dict):
         out["raw"] = True
         accepts = blob.get("accepts")
+        keep_all(accepts)
         if isinstance(accepts, list) and accepts:
             # Take the first option we can actually price, not accepts[0].
             # Sellers increasingly list several chains and the order is theirs to
@@ -180,6 +210,7 @@ def parse_quote(status, headers, text):
 
     def take(dec):
         """Absorb a decoded x402 challenge document."""
+        keep_all(dec.get("accepts"))
         a = (dec.get("accepts") or [{}])[0]
         amt = a.get("amount") or a.get("maxAmountRequired")
         if out["amount"] is None and amt is not None:
@@ -256,6 +287,30 @@ def catalog_price(item):
             if usd is not None:
                 return usd, a.get("payTo") or a.get("recipient"), a.get("network")
     return None, None, None
+
+
+def _accept_usd(a):
+    """One accept's price in dollars, or None when it cannot be priced."""
+    amt = a.get("amount") or a.get("maxAmountRequired")
+    if amt is None:
+        return None
+    try:
+        return to_usd(amt, a.get("asset"), a.get("network"))
+    except Exception:
+        return None
+
+
+def catalog_accepts(item):
+    """Every (network, address, price) a listing names for a resource: the listing side of
+    preflight.payto_agrees and preflight.price_agrees."""
+    out = []
+    for a in item.get("accepts") or []:
+        if isinstance(a, dict):
+            addr = a.get("payTo") or a.get("recipient")
+            row = [a.get("network"), addr, _accept_usd(a)]
+            if addr and row not in out:
+                out.append(row)
+    return out
 
 
 def derive_from_wellknown(origin):
@@ -337,11 +392,13 @@ def probe_origin(origin, items, seed_demand=None):
         "descriptions": [], "errors": [],
     }
 
+    own_docs = ""          # the seller's own catalogue, kept to see whether it names a live payTo (12/17/26)
     for path in ("/openapi.json", "/.well-known/x402"):
         st, _, txt, _ = http(f"https://{origin}{path}", timeout=8)
         if st == 200 and txt.strip().startswith("{"):
             res["discoverable"] = True
             res["discovery_paths"].append(path)
+            own_docs += txt.lower()
 
     # phantom test: a path that cannot exist. A 402 here means the seller
     # demands payment for resources it does not have.
@@ -398,6 +455,10 @@ def probe_origin(origin, items, seed_demand=None):
             "url": url, "method": method, "status": st, "ms": ms,
             "adv_amount": adv_amt, "live_amount": q["amount"],
             "adv_payto": adv_payto, "live_payto": q["payTo"],
+            "adv_accepts": catalog_accepts(it), "live_accepts": q.get("accepts_all") or [],
+            # Does the seller's OWN catalogue name an address its live quote pays? None when it publishes none.
+            "own_names_live": (any(str(a[1]).lower() in own_docs for a in (q.get("accepts_all") or []))
+                               if own_docs and q.get("accepts_all") else None),
             "network": q["network"] or adv_net, "schema": q["schema"],
             "structured": q["raw"], "payable": payable,
             "derived": bool(it.get("_derived")), "inconclusive": inconclusive,
@@ -483,27 +544,25 @@ def score(o):
             notes.append("challenges carry a complete, machine-payable quote")
 
     # 4. Price honesty: live quote vs advertised
-    comps = [c for c in paid if c["adv_amount"] is not None and c["live_amount"] is not None]
+    _pr = [(c, preflight.price_agrees(c, PRICE_TOLERANCE)) for c in paid]
+    comps = [c for c, r in _pr if r is not None]
     if comps:
-        oks = 0
-        for c in comps:
-            hi, lo = max(c["adv_amount"], c["live_amount"]), min(c["adv_amount"], c["live_amount"])
-            if hi == 0 or (hi - lo) / hi <= PRICE_TOLERANCE:
-                oks += 1
+        oks = sum(1 for _, r in _pr if r is True)
         s += W["price"] * (oks / len(comps))
         if oks < len(comps):
-            worst = max(comps, key=lambda c: abs((c["live_amount"] or 0) - (c["adv_amount"] or 0)))
+            worst = max((c for c, r in _pr if r is False),
+                        key=lambda c: abs((c["live_amount"] or 0) - (c["adv_amount"] or 0)))
             flags.append(f"price mismatch: registry says ${worst['adv_amount']}, endpoint demands ${worst['live_amount']}")
         else:
             notes.append("live quotes match the public registry")
 
     # 5. Payment address: matches the registry, or rotates by design
-    pcomp = [c for c in paid if c["adv_payto"] and c["live_payto"]]
+    pcomp = [r for r in (preflight.payto_agrees(c) for c in paid) if r is not None]
     if o.get("rotates_payto"):
         s += W["payto"]
         notes.append("issues a fresh receiving address per request")
     elif pcomp:
-        match = sum(1 for c in pcomp if c["adv_payto"].lower() == c["live_payto"].lower())
+        match = sum(1 for r in pcomp if r)
         s += W["payto"] * (match / len(pcomp))
         if match < len(pcomp):
             flags.append("pays to an address that is not the one on file in the registry")
@@ -579,8 +638,11 @@ def adoption(o, now=None):
     return tier, why
 
 
+PAYAI_ONLY = set()      # hosts whose listings came from the PayAI directory; filled by load_universe()
+
+
 def load_universe():
-    """The set of origins worth grading = CDP registry UNION x402scan sellers.
+    """The set of origins worth grading = CDP registry UNION x402scan sellers UNION the PayAI directory.
 
     Probing only the CDP registry grades a Coinbase directory, not the market:
     measured 2026-08-04, that misses 1,197 of 2,037 revenue-earning origins and
@@ -606,6 +668,25 @@ def load_universe():
         print("! data/x402scan_sellers.json missing — run fetch_sellers.py first; "
               "grading the CDP registry alone understates the market by ~35% of dollars")
 
+    # 12/16/26: the third source. The PayAI facilitator lists a resource once a payment for it settles
+    # there, and 1,076 of its 2,414 hosts were in neither source above (fetch_payai.py). A host Coinbase
+    # already lists keeps Coinbase's listings; a host only PayAI lists is probed from PayAI's, which have
+    # the same shape. PAYAI_ONLY lets main() label those hosts honestly. No snapshot, no change.
+    PAYAI_ONLY.clear()
+    pp = os.path.join(DATA, "payai_resources_raw.json")
+    if os.path.exists(pp):
+        cdp_hosts = {o for o, items in by_origin.items() if items}
+        extra = defaultdict(list)
+        for it in json.load(open(pp)):
+            u = it.get("resource", "") if isinstance(it, dict) else ""
+            if isinstance(u, str) and u.startswith("http"):
+                h = urllib.parse.urlparse(u).netloc
+                if h and h not in cdp_hosts:
+                    extra[h].append(it)
+        for h, items in extra.items():
+            by_origin[h] = items
+            PAYAI_ONLY.add(h)
+
     # Rank by settled dollars first (grade what money actually flows through),
     # then by how much the origin lists. Keeps `probe.py N` samples meaningful.
     origins = sorted(by_origin, key=lambda o: (-(demand.get(o, {}).get("usd") or 0.0),
@@ -614,6 +695,8 @@ def load_universe():
 
 
 def main():
+    if not name_the_bot_page_only_if_it_is_live():
+        print("  /bot is not being served yet, so this run's name tag names the front page")
     by_origin, demand, origins = load_universe()
     cdp_only = sum(1 for o in origins if by_origin[o] and o not in demand)
     both = sum(1 for o in origins if by_origin[o] and o in demand)
@@ -622,6 +705,8 @@ def main():
     limit = int(sys.argv[1]) if len(sys.argv) > 1 else len(origins)
     origins = origins[:limit]
     print(f"probing {len(origins)} origins ({sum(len(by_origin[o]) for o in origins)} listed resources)")
+    if PAYAI_ONLY:
+        print(f"  of which {len(PAYAI_ONLY & set(origins))} are listed only in the PayAI directory")
     print(f"  universe: {both} in both sources · {cdp_only} CDP-only · {scan_only} x402scan-only "
           f"(no CDP listing — resources derived from /.well-known/x402)")
 
@@ -668,16 +753,25 @@ def main():
             if done % 50 == 0:
                 print(f"  {done}/{len(origins)}")
 
+    # Say where each host's listings came from. probe_origin calls any host with listings "listed in CDP";
+    # for a host only the PayAI directory lists, that would be false.
+    for r in out:
+        r["listed_in_payai"] = r["origin"] in PAYAI_ONLY
+        if r["listed_in_payai"]:
+            r["listed_in_cdp"] = False
+
     TIER_RANK = {"established": 0, "traction": 1, "thin": 2, "self-traffic": 3, "dormant": 4}
     out.sort(key=lambda r: (TIER_RANK.get(r["tier"], 5),
                             -(r.get("settled_usd30d") or 0.0), -r["calls30d"], -r["score"]))
     stamp = time.strftime("%Y-%m-%d")
     payload = {"generated": time.strftime("%Y-%m-%d %H:%M:%S %Z"), "date": stamp,
                "source": "Coinbase CDP x402 discovery API + x402scan seller settlement "
-                         "+ live Touchstone probes",
+                         "+ PayAI facilitator directory + live What Agents Buy probes",
                "universe": {"total": len(out),
                             "listed_in_cdp": sum(1 for r in out if r.get("listed_in_cdp")),
-                            "x402scan_only": sum(1 for r in out if not r.get("listed_in_cdp")),
+                            "payai_only": sum(1 for r in out if r.get("listed_in_payai")),
+                            "x402scan_only": sum(1 for r in out if not r.get("listed_in_cdp")
+                                                 and not r.get("listed_in_payai")),
                             "resources_derived": sum(1 for r in out if r.get("derived_resources"))},
                "origins": out}
     json.dump(payload, open(os.path.join(DATA, f"probe_{stamp}.json"), "w"), indent=1)

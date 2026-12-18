@@ -22,6 +22,8 @@ Safety, because this spends real money against strangers' servers:
 import argparse, glob, json, os, re, subprocess, sys, time, uuid
 from urllib.parse import urlparse, urlencode
 
+import preflight   # pure rules; payto_agrees compares a listing with a live quote
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 # Raw responses we paid for live here, NOT under data/. build.py only globs
@@ -300,9 +302,12 @@ CANARY = [
     {"url": "https://vibesprings.net/api/price/btc-usd", "method": "GET", "body": None,
      "expect": ["change24h", "currency", "exchange", "high24h", "low24h", "name",
                 "price", "processingTime", "symbol", "type", "volume24h"]},
-    {"url": "https://api.seneschal.space/v1/q/zec/pools", "method": "GET", "body": None,
-     "expect": ["as_of_ms", "chain", "height", "network", "pools", "shielded_pct",
-                "shielded_zec", "total_supply_zec"]},
+    # 12/17/26: replaces api.seneschal.space/v1/q/zec/pools (verified 8/13), which answered 502 with its own
+    # upstream down, aborting two runs. It did NOT charge for those failed calls (the $0.002 that left the wallet
+    # on each run was the first canary above, paid and delivered). A canary has to be working TODAY: this one was
+    # bought and checked on 12/17 (the UTC second, within a second of the payment's block). $0.001, the same price.
+    {"url": "https://api.paxiom.org/v1/x402/time", "method": "GET", "body": None,
+     "expect": ["ok", "unixEpochSec", "recommendedValidBeforeSec", "ack"]},
 ]
 
 
@@ -463,11 +468,8 @@ def main():
         # to check for delivery; it already failed the cheaper test.
         if o:
             checked = [cx for cx in (o.get("checked") or []) if not cx.get("inconclusive")]
-            bad_price = any(cx.get("adv_amount") and cx.get("live_amount")
-                            and abs(cx["adv_amount"] - cx["live_amount"]) / max(cx["adv_amount"], cx["live_amount"]) > 0.02
-                            for cx in checked)
-            bad_payto = any((cx.get("adv_payto") or "") and (cx.get("live_payto") or "")
-                            and cx["adv_payto"].lower() != cx["live_payto"].lower() for cx in checked)
+            bad_price = any(preflight.price_agrees(cx) is False for cx in checked)
+            bad_payto = any(preflight.payto_agrees(cx) is False for cx in checked)
             if a.reliable_only and (bad_price or bad_payto or o.get("phantom")):
                 continue
         seen_hosts.add(host)

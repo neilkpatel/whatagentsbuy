@@ -154,6 +154,38 @@ def _wrap(ev, *, kind, ts, latency_ms, raw_ref, truth=None):
     return r
 
 
+def purchase_days():
+    """When each call was actually bought: {transaction: day} and {url: latest day}, read from the dated
+    files the purchases were first written to (data/conformance_YYYY-MM-DD.json).
+
+    The verified file (conformance_verified.json) keeps one row per call and no date. Until 12/17/26 every
+    receipt made from it was stamped with that file's `generated` time, so 769 sellers showed
+    "last paid 2026-12-16 12:34:57", the minute the file was last rewritten; 531 of them were provably paid
+    earlier (median 108 days). A call found in no dated file gets no date: unknown is said as unknown."""
+    import glob, re
+    by_tx, by_url = {}, {}
+    for path in sorted(glob.glob(os.path.join(DATA, "conformance_2*.json"))):
+        day = os.path.basename(path)[len("conformance_"):-len(".json")]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        try:
+            rows = json.load(open(path)).get("rows", [])
+        except (OSError, ValueError):
+            continue
+        for r in rows:
+            if r.get("tx"):
+                by_tx.setdefault(str(r["tx"]).lower(), day)     # the first day a transaction appears is its day
+            if r.get("url"):
+                by_url[r["url"]] = day                          # a call with no transaction: the latest day it ran
+    return by_tx, by_url
+
+
+def bought_on(row, days):
+    """The day this verified row was bought, or "" when no dated file holds it."""
+    by_tx, by_url = days
+    return by_tx.get(str(row.get("tx") or "").lower()) or by_url.get(row.get("url")) or ""
+
+
 # ---- adapters: turn a graded row into a receipt -------------------------------
 def receipt_from_conformance(row, cap_index=None, generated_ts=""):
     ev = _evidence(
@@ -168,6 +200,11 @@ def receipt_from_conformance(row, cap_index=None, generated_ts=""):
     if cap_index is not None:
         raw_ref = find_delivery_capture(cap_index, ev["url"], ev["tx"],
                                         call_id=row.get("call_id"))
+    # No dated purchase file holds this call? The archived capture it points at is named for its day.
+    if not generated_ts and raw_ref:
+        import re
+        m = re.search(r"raw_(\d{4}-\d{2}-\d{2})", json.dumps(raw_ref))
+        generated_ts = m.group(1) if m else ""
     return _wrap(ev, kind="delivery", ts=generated_ts,
                  latency_ms=_i(row.get("ms")), raw_ref=raw_ref)
 
@@ -753,9 +790,12 @@ def backfill():
     doc = json.load(open(src))
     gts = doc.get("generated", "")
     fresh = []
+    days = purchase_days()
     for row in doc.get("rows", []):
         if row.get("url"):
-            fresh.append(receipt_from_conformance(row, cap_index, gts))
+            fresh.append(receipt_from_conformance(row, cap_index, bought_on(row, days)))
+    undated = sum(1 for r in fresh if not r["ts"])
+    print(f"dated {len(fresh) - undated} of {len(fresh)} delivery receipts from the dated purchase files and capture names; {undated} have no date on file")
     made = len(fresh)
     with_raw = sum(1 for r in fresh if r["delivery"]["raw_ref"])
 
