@@ -1747,14 +1747,39 @@ def test_og_card_renders_from_snapshot_and_degrades():
     check("og: writes nothing when it refuses", not os.path.exists(out2))
 
 
+_PRIVATE_PARTS = ("/data/", "/public/", "/captures/", ".vercelignore")
+
+
+def _private_data_absent():
+    """The public mirror (github.com/neilkpatel/whatagentsbuy) ships the code without data/ on purpose."""
+    return not os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+
+
 def main():
+    skipped = []
     for fn in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         try:
             fn()
-        except Exception as e:
+        except FileNotFoundError as e:
+            # 12/18/26: in the public mirror a test that needs a private data file is skipped, not failed.
+            if _private_data_absent() and any(p in str(e) for p in _PRIVATE_PARTS):
+                skipped.append(fn.__name__)
+                continue
             global _fail
             _fail += 1
             print(f"  ERROR in {fn.__name__}: {e}")
+        except ModuleNotFoundError as e:
+            # buy_queue.py (and weird_spree.py) stay private: publish-public.sh leaves them out on purpose.
+            if _private_data_absent() and e.name in ("buy_queue", "weird_spree"):
+                skipped.append(fn.__name__)
+                continue
+            _fail += 1
+            print(f"  ERROR in {fn.__name__}: {e}")
+        except Exception as e:
+            _fail += 1
+            print(f"  ERROR in {fn.__name__}: {e}")
+    if skipped:
+        print(f"  skipped {len(skipped)} test(s) that need the private data folder or a private script: {', '.join(skipped)}")
     print(f"\n{_pass} passed, {_fail} failed")
     return 1 if _fail else 0
 
